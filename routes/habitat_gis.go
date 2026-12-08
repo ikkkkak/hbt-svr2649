@@ -1303,14 +1303,12 @@ func locationNamesMatch(a, aAr, b, bAr string) bool {
 func GetHabitatPlot(ctx iris.Context) {
 	plotID, _ := strconv.ParseUint(ctx.Params().Get("plotId"), 10, 32)
 	var plot models.HabitatPlot
-	forSaleJoin := habitatForSaleJoinSQL
-	forSaleExpr := habitatForSaleSelectExpr()
-	if err := storage.DB.Model(&models.HabitatPlot{}).
-		Joins(forSaleJoin).
-		Select(
-			"habitat_plots.*",
-			forSaleExpr,
-		).
+	// Fast PRIMARY-KEY lookup. The old query joined a `SELECT DISTINCT
+	// habitat_plot_id FROM landmarks …` subquery that got materialised on every
+	// single plot tap — a full landmarks scan that took ~15s. A plot tap must be
+	// instant, so the for-sale status is resolved separately below with an
+	// indexed existence check (landmarks.habitat_plot_id is indexed).
+	if err := storage.DB.
 		Preload("Sector").
 		Preload("Plan").
 		Preload("SubSector").
@@ -1319,11 +1317,19 @@ func GetHabitatPlot(ctx iris.Context) {
 		ctx.JSON(iris.Map{"error": "Plot not found"})
 		return
 	}
+
+	var forSale int64
+	storage.DB.Table("landmarks").
+		Where("habitat_plot_id = ? AND is_verified = TRUE AND is_published = TRUE AND status = 'verified'", plot.ID).
+		Limit(1).
+		Count(&forSale)
+
 	ensureHabitatPlotPlanSector(&plot)
 	before := plot
 	plots := []models.HabitatPlot{plot}
 	fillHabitatPlotsDerivedFields(storage.DB, plots)
 	plot = plots[0]
+	plot.IsForSale = forSale > 0
 	logHabitatPlotAPI("GET /api/habitat/plots/{plotId}", &before, &plot)
 	ctx.JSON(iris.Map{"success": true, "data": plot})
 }

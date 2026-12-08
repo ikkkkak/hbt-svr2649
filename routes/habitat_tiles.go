@@ -402,6 +402,12 @@ func habitatSectorTileLegacy(sectorID uint, z, x, y int) ([]byte, error) {
 		if len(orbRing) > 0 && !orbRing[0].Equal(orbRing[len(orbRing)-1]) {
 			orbRing = append(orbRing, orbRing[0])
 		}
+		// Skip degenerate rings (a valid closed ring needs >= 4 points).
+		// Feeding these to mvt.Marshal is a common cause of the whole tile
+		// failing to encode (HTTP 500 → the whole quartier goes blank).
+		if len(orbRing) < 4 {
+			continue
+		}
 
 		// Normalize winding order. orb's mvt.Marshal does NOT correct ring
 		// orientation (only its decoder does), so a source polygon wound the
