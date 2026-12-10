@@ -270,6 +270,19 @@ func main() {
 			routes.BackfillHabitatCentroidsFromGeoJSON()
 		}
 	}()
+	// Sub-sector ("Ilot"/city-block) tier backfill — Ancien Aéroport et al carry
+	// their block code only on each plot's il_value; this derives the
+	// habitat_sub_sectors rows and links plots so the Zone→Quartier→block→plot
+	// drill-down has blocks to show. Once on boot, then hourly so new imports
+	// self-heal (idempotent).
+	go func() {
+		routes.BackfillAllHabitatSubSectors()
+		t := time.NewTicker(1 * time.Hour)
+		defer t.Stop()
+		for range t.C {
+			routes.BackfillAllHabitatSubSectors()
+		}
+	}()
 	// MeskenyGPT market-data refresh — re-scrape active web sources every 6h
 	// so the AI cites current listings. First run is delayed 2 min so boot
 	// isn't slowed; disable per-source via the admin "Pause" toggle.
@@ -464,6 +477,7 @@ func main() {
 	app.Get("/api/health", routes.HealthLive)
 	app.Get("/api/health/ready", routes.HealthReady)
 	app.Get("/api/health/deep", routes.HealthDeep)
+	app.Get("/api/app/version", routes.GetAppVersion)
 
 	// meskeny.com public web: app-link association files + per-listing Open
 	// Graph pages (WhatsApp/social previews + Universal Link app-open).
@@ -472,6 +486,7 @@ func main() {
 	app.Get("/property-sale/{slug:string}", routes.ServePropertySaleOG)
 	app.Get("/property/{slug:string}", routes.ServeRentalOG)
 	app.Get("/land/{slug:string}", routes.ServeLandmarkOG)
+	app.Get("/p/{code:string}", routes.ShareOGPage) // opaque share-code landing (meskeny.com/p/0X5M639)
 
 	// Simple test endpoint
 	app.Get("/test", func(ctx iris.Context) {
@@ -1579,6 +1594,8 @@ func main() {
 		habitat.Get("/plans/{planId:uint}/sectors", routes.GetHabitatSectorsByPlan)
 		habitat.Get("/sectors/{sectorId:uint}/plots", routes.GetHabitatPlotsBySector)
 		habitat.Get("/sectors/{sectorId:uint}/sub-sectors", routes.GetHabitatSubSectorsBySector)
+		habitat.Get("/sectors/{sectorId:uint}/ilots", routes.GetHabitatSectorIlots)
+		habitat.Post("/admin/backfill-sub-sectors", routes.AdminHabitatBackfillSubSectors)
 		habitat.Get("/quartiers/{quartierId:uint}/sub-sectors", routes.GetSubSectorsForQuartier)
 		habitat.Get("/sub-sectors/{subSectorId:uint}", routes.GetHabitatSubSector)
 		habitat.Get("/sub-sectors/{subSectorId:uint}/plots", routes.GetHabitatPlotsBySubSector)

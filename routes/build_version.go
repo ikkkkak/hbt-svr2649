@@ -14,7 +14,7 @@ import (
 // endpoint returns, the running binary is stale.
 //
 // Format: YYYY.MM.DD-N  (N = nth bump that day). Keep it short.
-const HabitatAPIVersion = "2026.08.03-12"
+const HabitatAPIVersion = "2026.12.08-1"
 
 // processStartedAt marks when THIS binary started — a fresh timestamp proves
 // the process actually restarted (a redeploy), independent of the version

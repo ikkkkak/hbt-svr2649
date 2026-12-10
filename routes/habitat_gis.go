@@ -1073,7 +1073,7 @@ func GetSubSectorsForQuartier(ctx iris.Context) {
 	var subSectors []models.HabitatSubSector
 	if err := storage.DB.
 		Where("sector_id = ? AND plot_count > 0", sectorID).
-		Order("name ASC").
+		Order(habitatSubSectorNaturalOrderSQL).
 		Find(&subSectors).Error; err != nil {
 		ctx.StatusCode(http.StatusInternalServerError)
 		ctx.JSON(iris.Map{"error": "Failed to fetch sub-sectors"})

@@ -42,6 +42,7 @@ func ServeAppleAppSiteAssociation(ctx iris.Context) {
 						{"/": "/property-sale/*"},
 						{"/": "/property/*"},
 						{"/": "/land/*"},
+						{"/": "/p/*"},
 					},
 				},
 			},
@@ -204,4 +205,54 @@ func ServeLandmarkOG(ctx iris.Context) {
 		}
 	}
 	renderOG(ctx, title, desc, image, "/land/"+ctx.Params().Get("slug"))
+}
+
+// GET /p/{code} — opaque share-code landing page (meskeny.com/p/0X5M639).
+// This is the canonical URL users share: it leaks no numeric id or API host and
+// no French slug. DecodeShareCode (byte-for-byte identical to the app's
+// utils/shareCode.ts) turns the code back into kind+id, and we render the same
+// OG card as the per-type routes. On a device with the app installed the
+// Universal Link (see the /p/* AASA component above) opens it in-app, where
+// getStateFromPath resolves the code to the exact listing screen; otherwise this
+// page shows the photo/title and a button into the app.
+func ShareOGPage(ctx iris.Context) {
+	code := ctx.Params().Get("code")
+	path := "/p/" + code
+	kind, id, ok := DecodeShareCode(code)
+	if !ok || id == 0 {
+		renderOG(ctx, "", "", "", path)
+		return
+	}
+	title, desc, image := "", "", ""
+	switch kind {
+	case "sale":
+		var p models.PropertySale
+		if storage.DB.Select("id", "title", "city", "images").First(&p, id).Error == nil {
+			title = p.Title
+			image = firstNonEmpty(p.Images)
+			if p.City != "" {
+				desc = "For sale · " + p.City
+			}
+		}
+	case "rent":
+		var p models.Property
+		if storage.DB.Select("id", "title", "city", "images").First(&p, id).Error == nil {
+			title = p.Title
+			image = firstNonEmpty(imagesFromJSONString(p.Images))
+			if p.City != "" {
+				desc = "For rent · " + p.City
+			}
+		}
+	case "land":
+		var l models.Landmark
+		if storage.DB.Select("id", "title", "district", "region", "images").First(&l, id).Error == nil {
+			title = l.Title
+			image = firstLandmarkImageURL(l)
+			loc := strings.TrimSpace(l.District + " " + l.Region)
+			if loc != "" {
+				desc = "Land · " + loc
+			}
+		}
+	}
+	renderOG(ctx, title, desc, image, path)
 }

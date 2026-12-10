@@ -404,6 +404,20 @@ func performMigrations(db *gorm.DB) {
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_landmarks_zone_id ON landmarks(zone_id);")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_landmarks_quartier_id ON landmarks(quartier_id);")
 	db.Exec("CREATE INDEX IF NOT EXISTS idx_landmarks_habitat_plot_id ON landmarks(habitat_plot_id);")
+	// Partial index matching the cadastre "is_for_sale" predicate exactly
+	// (see habitatForSaleJoinSQL + GetHabitatPlot's existence count). It holds
+	// only the handful of verified+published for-sale plot ids, so the DISTINCT
+	// subquery and the per-plot existence check become index-only and instant —
+	// the speed of a stored column with none of the staleness: the index tracks
+	// landmark inserts/edits/deletes automatically, so a plot's for-sale badge is
+	// never wrong. This is why we keep the live JOIN instead of denormalising
+	// is_for_sale onto habitat_plots.
+	db.Exec(`CREATE INDEX IF NOT EXISTS idx_landmarks_for_sale_plot
+		ON landmarks(habitat_plot_id)
+		WHERE habitat_plot_id IS NOT NULL
+		  AND is_verified = TRUE
+		  AND is_published = TRUE
+		  AND status = 'verified'`)
 
 	// Add true_broker column to users (admin-verified broker; all their properties show TrueBroker)
 	db.Exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS true_broker BOOLEAN DEFAULT FALSE;")

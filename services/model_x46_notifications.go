@@ -177,20 +177,43 @@ func BatchNotifyInterestedUsers(ctx context.Context, sale models.PropertySale) {
 	var prefs []models.NotificationPreference
 	storage.DB.WithContext(ctx).
 		Where("enabled = ? AND LOWER(location) LIKE ?", true, "%"+strings.ToLower(city)+"%").
-		Limit(25).
+		Limit(500).
 		Find(&prefs)
+
+	ns := NewNotificationService()
 	for _, pref := range prefs {
-		if pref.UserID == nil || *pref.UserID == 0 {
+		// Authenticated device → personalised path (AI copy + per-user daily cap).
+		if pref.UserID != nil && *pref.UserID != 0 {
+			uid := *pref.UserID
+			var count int64
+			storage.DB.Model(&models.AINotification{}).
+				Where("user_id = ? AND created_at >= ?", uid, time.Now().Add(-24*time.Hour)).
+				Count(&count)
+			if count >= 5 {
+				continue
+			}
+			EvaluatePropertyMatchNotification(ctx, uid, sale)
 			continue
 		}
-		uid := *pref.UserID
-		var count int64
-		storage.DB.Model(&models.AINotification{}).
-			Where("user_id = ? AND created_at >= ?", uid, time.Now().Add(-24*time.Hour)).
-			Count(&count)
-		if count >= 5 {
+
+		// Anonymous device (logged out) — still notify it. This is the marketing
+		// reach: any device with notifications enabled and a matching location
+		// gets the new-listing push, whether or not anyone is signed in.
+		// sendRichToTokenWithGuards applies the per-device quiet-hours / daily-cap
+		// throttle stored on the NotificationPreference row.
+		token := strings.TrimSpace(pref.PushToken)
+		if token == "" {
 			continue
 		}
-		EvaluatePropertyMatchNotification(ctx, uid, sale)
+		lang := strings.TrimSpace(pref.Language)
+		if lang == "" {
+			lang = "en"
+		}
+		title, body := ModelX46PropertyMatchFallback(lang, sale.Title, sale.City)
+		data := map[string]string{
+			"property_sale_id": fmt.Sprintf("%d", sale.ID),
+			"screen":           "PropertySaleDetails",
+		}
+		_ = ns.sendRichToTokenWithGuards(token, title, body, "", data, "property_match")
 	}
 }
