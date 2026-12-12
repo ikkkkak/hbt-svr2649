@@ -105,16 +105,21 @@ func getNotificationBody(language, notificationType, location string) string {
 }
 
 func main() {
+	// Quiet the standard logger first thing so the boot sequence below (and all
+	// migration/backfill chatter) is filtered down to warnings + errors unless
+	// LOG_VERBOSE=1. See logging.go.
+	installQuietLogging()
+
 	fmt.Println("🚀 Starting apartments-clone-server...")
-	fmt.Println("🔍 Debug: Main function started")
+	vprintln("🔍 Debug: Main function started")
 
 	// Only load .env in development (Cloud Run / Docker do not have .env — set env vars in Cloud Run console)
 	if os.Getenv("RENDER") == "" {
-		fmt.Println("🔍 Debug: Loading .env file...")
+		vprintln("🔍 Debug: Loading .env file...")
 		godotenv.Load()
-		fmt.Println("📁 Loaded .env file")
+		vprintln("📁 Loaded .env file")
 	} else {
-		fmt.Println("🌐 Running on Render (production)")
+		vprintln("🌐 Running on Render (production)")
 	}
 
 	// Required for JWT: login and auth will return 401 if these are missing (e.g. on Cloud Run without env vars)
@@ -125,10 +130,10 @@ func main() {
 		log.Fatalf("❌ REFRESH_TOKEN_SECRET is required. Set it in Cloud Run: Service → Edit → Variables → REFRESH_TOKEN_SECRET (use the same value as local .env)")
 	}
 
-	fmt.Println("🔍 Debug: About to initialize services...")
+	vprintln("🔍 Debug: About to initialize services...")
 
 	// Initialize services with error handling
-	fmt.Println("🔧 Initializing database...")
+	vprintln("🔧 Initializing database...")
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -142,7 +147,7 @@ func main() {
 		// Start property cleanup scheduler (runs daily at 2 AM)
 		cleanupService := services.NewPropertyCleanupService()
 		cleanupService.StartCleanupScheduler()
-		fmt.Println("✅ Database initialized successfully")
+		vprintln("✅ Database initialized successfully")
 		// Auto-migrate chat, AI, and moderation tables (idempotent)
 		if err := storage.DB.AutoMigrate(
 			&models.ChatMessage{},
@@ -167,14 +172,14 @@ func main() {
 		); err != nil {
 			fmt.Printf("❌ Failed to migrate moderation tables: %v\n", err)
 		} else {
-			fmt.Println("✅ Tables migrated (chat_messages, hidden_properties, property_reports, user_flags, hidden_videos, property_sale_reports, landmark_reports, property_sale_videos, user_blocked_organizations, ai_chat_sessions, ai_chat_messages, device_registrations, device_sessions)")
+			vprintln("✅ Tables migrated (chat_messages, hidden_properties, property_reports, user_flags, hidden_videos, property_sale_reports, landmark_reports, property_sale_videos, user_blocked_organizations, ai_chat_sessions, ai_chat_messages, device_registrations, device_sessions)")
 		}
 		if storage.DB != nil {
-			fmt.Println("🔧 Backfilling habitat plot centroids from geometry…")
+			vprintln("🔧 Backfilling habitat plot centroids from geometry…")
 			routes.EnsureHabitatCentroidsBackfilled(storage.DB)
 		}
 	}()
-	fmt.Println("🔧 Initializing media CDN...")
+	vprintln("🔧 Initializing media CDN...")
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -185,7 +190,7 @@ func main() {
 		storage.InitializeMediaCDN()
 	}()
 
-	fmt.Println("🔧 Initializing Redis...")
+	vprintln("🔧 Initializing Redis...")
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -194,11 +199,11 @@ func main() {
 			}
 		}()
 		storage.InitializeRedis()
-		fmt.Println("✅ Redis initialized successfully")
+		vprintln("✅ Redis initialized successfully")
 	}()
 
 	// Initialize FCM (Firebase Cloud Messaging)
-	fmt.Println("🔧 Initializing FCM...")
+	vprintln("🔧 Initializing FCM...")
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -210,7 +215,7 @@ func main() {
 			log.Printf("⚠️ FCM initialization failed: %v", err)
 			log.Printf("⚠️ Push notifications will fall back to Expo Push service")
 		} else {
-			fmt.Println("✅ FCM initialized successfully")
+			vprintln("✅ FCM initialized successfully")
 		}
 	}()
 
@@ -223,7 +228,7 @@ func main() {
 	services.StartAINotificationQueue()
 	services.StartNotificationOrchestratorWorkers()
 
-	fmt.Println("🔧 Initializing WebSocket Hub...")
+	vprintln("🔧 Initializing WebSocket Hub...")
 	websocketHub.InitHub()
 	// Unified user-based realtime hub (direct messages + inbox updates)
 	realtime.StartUserHubRedisSubscriber()
@@ -295,10 +300,10 @@ func main() {
 			services.ScrapeAllActiveSources()
 		}
 	}()
-	fmt.Println("✅ WebSocket Hub initialized successfully")
+	vprintln("✅ WebSocket Hub initialized successfully")
 
 	// Initialize MeskenyGPT AI service (shared AI infrastructure)
-	fmt.Println("🔧 Initializing MeskenyGPT AI service...")
+	vprintln("🔧 Initializing MeskenyGPT AI service...")
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -314,11 +319,11 @@ func main() {
 		services.RegisterSemanticIndexHook(func(source string, id uint) {
 			_ = semanticEng.IndexListing(context.Background(), source, id)
 		})
-		fmt.Println("✅ MeskenyGPT AI service initialized successfully and wired to /api/ai/chat")
+		vprintln("✅ MeskenyGPT AI service initialized successfully and wired to /api/ai/chat")
 	}()
 
 	// Listing AI worker (Add with AI — rent / sale / land drafts)
-	fmt.Println("🔧 Initializing Listing AI worker...")
+	vprintln("🔧 Initializing Listing AI worker...")
 	listingAIGen := listing_ai.NewGenerator(services.NewAIService())
 	listingAIWorker := listing_ai.NewWorker(listingAIGen)
 	listing_ai.DefaultWorker = listingAIWorker
@@ -328,20 +333,27 @@ func main() {
 			fmt.Printf("⚠️ Listing AI catalog warm-up: %v\n", err)
 		}
 	}()
-	fmt.Println("✅ Listing AI worker ready (/api/listing-ai/jobs)")
+	vprintln("✅ Listing AI worker ready (/api/listing-ai/jobs)")
 
 	// Nearby places (Google Places API) for property sales — restaurants, hospitals, schools
 	places.DefaultService = places.NewService(os.Getenv("GOOGLE_PLACES_API_KEY"))
 	if places.DefaultService != nil && os.Getenv("GOOGLE_PLACES_API_KEY") != "" {
-		fmt.Println("✅ Nearby places service initialized (GOOGLE_PLACES_API_KEY set)")
+		vprintln("✅ Nearby places service initialized (GOOGLE_PLACES_API_KEY set)")
 	}
 
-	fmt.Println("🔧 Creating Iris app...")
+	vprintln("🔧 Creating Iris app...")
 	app := iris.New()
 	app.Validator = validator.New()
+	// Quiet Iris's own framework logger in production (route-build / info chatter);
+	// warnings and errors still print. LOG_VERBOSE=1 keeps it at debug.
+	if verboseLogging {
+		app.Logger().SetLevel("debug")
+	} else {
+		app.Logger().SetLevel("warn")
+	}
 
 	// CORS configuration
-	fmt.Println("🔧 Setting up CORS...")
+	vprintln("🔧 Setting up CORS...")
 	app.AllowMethods(iris.MethodOptions)
 	app.UseRouter(func(ctx iris.Context) {
 		ctx.Header("Access-Control-Allow-Origin", ctx.GetHeader("Origin"))
@@ -417,7 +429,7 @@ func main() {
 	})
 
 	// Minimal middleware - compression only
-	fmt.Println("🔧 Setting up middleware...")
+	vprintln("🔧 Setting up middleware...")
 	app.Use(iris.Compression)
 
 	// JWT Verifiers
@@ -471,7 +483,7 @@ func main() {
 	}
 
 	// Health — liveness vs readiness vs deep diagnostics
-	fmt.Println("🔧 Setting up health check endpoints...")
+	vprintln("🔧 Setting up health check endpoints...")
 	app.Get("/health", routes.HealthLive)
 	app.Get("/healthz", routes.HealthLive)
 	app.Get("/api/health", routes.HealthLive)
@@ -942,7 +954,7 @@ func main() {
 					ctx.JSON(iris.Map{"error": "Failed to create notification preference"})
 					return
 				}
-				fmt.Printf("✅ Created new notification preference for push token: %s\n", req.PushToken[:20]+"...")
+				vprintf("✅ Created new notification preference for push token: %s\n", req.PushToken[:20]+"...")
 			} else {
 				// Update existing record
 				now := time.Now()
@@ -975,7 +987,7 @@ func main() {
 					ctx.JSON(iris.Map{"error": "Failed to update notification preference"})
 					return
 				}
-				fmt.Printf("✅ Updated notification preference for push token: %s\n", req.PushToken[:20]+"...")
+				vprintf("✅ Updated notification preference for push token: %s\n", req.PushToken[:20]+"...")
 			}
 
 			ctx.JSON(iris.Map{
@@ -1002,17 +1014,17 @@ func main() {
 				return
 			}
 
-			fmt.Printf("✅ Successfully parsed JSON request\n")
+			vprintf("✅ Successfully parsed JSON request\n")
 
-			fmt.Printf("🔔 Received notification request: user_id=%v, language=%s, location=%s\n", req.UserID, req.Language, req.Location)
+			vprintf("🔔 Received notification request: user_id=%v, language=%s, location=%s\n", req.UserID, req.Language, req.Location)
 
 			// Debug: Show all notification preferences in database
 			var allPrefs []models.NotificationPreference
 			storage.DB.Find(&allPrefs)
-			fmt.Printf("🔍 Total notification preferences in database: %d\n", len(allPrefs))
+			vprintf("🔍 Total notification preferences in database: %d\n", len(allPrefs))
 			for i, p := range allPrefs {
 				if i < 5 { // Show first 5
-					fmt.Printf("  %d: user_id=%v, location=%s, enabled=%v, push_token=%s\n",
+					vprintf("  %d: user_id=%v, location=%s, enabled=%v, push_token=%s\n",
 						i+1, p.UserID, p.Location, p.Enabled, p.PushToken[:20]+"...")
 				}
 			}
@@ -1023,23 +1035,23 @@ func main() {
 
 			if req.UserID != nil {
 				// Look for registered user
-				fmt.Printf("🔍 Looking for registered user with ID: %d\n", *req.UserID)
+				vprintf("🔍 Looking for registered user with ID: %d\n", *req.UserID)
 				query = storage.DB.Where("user_id = ? AND enabled = ?", *req.UserID, true).First(&pref)
 			} else {
 				// Look for anonymous user by location (approximate match)
-				fmt.Printf("🔍 Looking for anonymous user with location: %s\n", req.Location)
+				vprintf("🔍 Looking for anonymous user with location: %s\n", req.Location)
 				query = storage.DB.Where("user_id IS NULL AND enabled = ? AND location = ?", true, req.Location).First(&pref)
 			}
 
 			if query.Error != nil {
 				fmt.Printf("❌ No notification preferences found: %v\n", query.Error)
-				fmt.Printf("🔍 Tried query: user_id=%v, location=%s\n", req.UserID, req.Location)
+				vprintf("🔍 Tried query: user_id=%v, location=%s\n", req.UserID, req.Location)
 				ctx.StatusCode(iris.StatusNotFound)
 				ctx.JSON(iris.Map{"error": "User notification preferences not found"})
 				return
 			}
 
-			fmt.Printf("✅ Found notification preference for push token: %s\n", pref.PushToken[:20]+"...")
+			vprintf("✅ Found notification preference for push token: %s\n", pref.PushToken[:20]+"...")
 
 			// RATE LIMITING: Check if notifications were sent recently (within last 2 hours)
 			if pref.LastNotificationSent != nil {
@@ -1089,12 +1101,12 @@ func main() {
 				if err != nil {
 					fmt.Printf("❌ Error sending notification: %v\n", err)
 				} else {
-					fmt.Printf("✅ Notification sent, status: %d\n", resp.StatusCode)
+					vprintf("✅ Notification sent, status: %d\n", resp.StatusCode)
 					resp.Body.Close()
 				}
 			}()
 
-			fmt.Printf("✅ Background notification scheduled for user\n")
+			vprintf("✅ Background notification scheduled for user\n")
 			ctx.JSON(iris.Map{
 				"success": true,
 				"message": "Background notification scheduled",
