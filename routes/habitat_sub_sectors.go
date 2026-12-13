@@ -10,6 +10,15 @@ import (
 	"github.com/kataras/iris/v12"
 )
 
+// habitatSubSectorNaturalOrderSQL orders blocks numerically (1,2,…,10,…,89)
+// rather than lexicographically. Block codes are zero-padded ("01_NC".."73_NC")
+// so a plain name/code sort already reads correctly; this is a safety net for
+// any non-padded names.
+const habitatSubSectorNaturalOrderSQL = `
+	CASE WHEN name ~ '^[0-9]+$' THEN name::bigint END ASC NULLS LAST,
+	name ASC
+`
+
 // GET /api/habitat/sectors/{sectorId}/sub-sectors
 // Only sub-sectors with at least one plot are returned — a sector with no
 // Ilot subdivisions in the source cadastre data simply returns an empty

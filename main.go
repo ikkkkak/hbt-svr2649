@@ -275,19 +275,9 @@ func main() {
 			routes.BackfillHabitatCentroidsFromGeoJSON()
 		}
 	}()
-	// Sub-sector ("Ilot"/city-block) tier backfill — Ancien Aéroport et al carry
-	// their block code only on each plot's il_value; this derives the
-	// habitat_sub_sectors rows and links plots so the Zone→Quartier→block→plot
-	// drill-down has blocks to show. Once on boot, then hourly so new imports
-	// self-heal (idempotent).
-	go func() {
-		routes.BackfillAllHabitatSubSectors()
-		t := time.NewTicker(1 * time.Hour)
-		defer t.Stop()
-		for range t.C {
-			routes.BackfillAllHabitatSubSectors()
-		}
-	}()
+	// (habitat_sub_sectors are now populated + maintained by the import pipeline
+	// with canonical codes like "01_NC"; the old il_value-derived boot backfill
+	// was removed because it produced bare-number duplicates that conflicted.)
 	// MeskenyGPT market-data refresh — re-scrape active web sources every 6h
 	// so the AI cites current listings. First run is delayed 2 min so boot
 	// isn't slowed; disable per-source via the admin "Pause" toggle.
@@ -1606,8 +1596,9 @@ func main() {
 		habitat.Get("/plans/{planId:uint}/sectors", routes.GetHabitatSectorsByPlan)
 		habitat.Get("/sectors/{sectorId:uint}/plots", routes.GetHabitatPlotsBySector)
 		habitat.Get("/sectors/{sectorId:uint}/sub-sectors", routes.GetHabitatSubSectorsBySector)
-		habitat.Get("/sectors/{sectorId:uint}/ilots", routes.GetHabitatSectorIlots)
-		habitat.Post("/admin/backfill-sub-sectors", routes.AdminHabitatBackfillSubSectors)
+		// Disambiguating by-number search: plot numbers repeat across Ilot blocks,
+		// so this returns ALL matches in the sector, each with its sub-sector.
+		habitat.Get("/sectors/{sectorId:uint}/plots/by-number/{plotNumber:string}", routes.GetHabitatPlotsBySectorAndNumber)
 		habitat.Get("/quartiers/{quartierId:uint}/sub-sectors", routes.GetSubSectorsForQuartier)
 		habitat.Get("/sub-sectors/{subSectorId:uint}", routes.GetHabitatSubSector)
 		habitat.Get("/sub-sectors/{subSectorId:uint}/plots", routes.GetHabitatPlotsBySubSector)
