@@ -1602,6 +1602,8 @@ func main() {
 		habitat.Get("/quartiers/{quartierId:uint}/sub-sectors", routes.GetSubSectorsForQuartier)
 		habitat.Get("/sub-sectors/{subSectorId:uint}", routes.GetHabitatSubSector)
 		habitat.Get("/sub-sectors/{subSectorId:uint}/plots", routes.GetHabitatPlotsBySubSector)
+		// Compact parcel outlines for one sub-sector (the sous-quartier cadastre).
+		habitat.Get("/sub-sectors/{subSectorId:uint}/cadastre", routes.GetHabitatSubSectorCadastre)
 		habitat.Get("/version", routes.GetHabitatAPIVersion)
 		habitat.Get("/sectors/{sectorId:uint}/diag", routes.GetHabitatSectorDiag)
 		habitat.Post("/admin/backfill-geom", routes.TriggerHabitatGeomBackfill)

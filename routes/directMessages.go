@@ -304,6 +304,10 @@ func SendDirectMessage(ctx iris.Context) {
 		} else {
 			senderName := fmt.Sprintf("%s %s", sender.FirstName, sender.LastName)
 			messageBody := body.Content
+			if body.Type == "property_card" {
+				// Card content is a JSON payload; notify with the guest's caption instead.
+				messageBody = propertyCardPushText(body.Content)
+			}
 			if len(messageBody) > 120 {
 				messageBody = messageBody[:120] + "…"
 			}
@@ -1054,4 +1058,16 @@ func RemoveMessageReaction(ctx iris.Context) {
 		"message":        "reaction removed",
 		"reactions_data": reactionsData,
 	})
+}
+
+// propertyCardPushText returns the notification text for a property card message.
+// The card content is a JSON payload, so the guest's caption is used instead.
+func propertyCardPushText(content string) string {
+	var card struct {
+		Caption string `json:"caption"`
+	}
+	if err := json.Unmarshal([]byte(content), &card); err == nil && strings.TrimSpace(card.Caption) != "" {
+		return strings.TrimSpace(card.Caption)
+	}
+	return "Shared a property with you"
 }
