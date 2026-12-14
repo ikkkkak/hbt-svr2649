@@ -13,11 +13,14 @@ import (
 const shareAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ" // Crockford-ish base32
 const shareCodeLen = 7
 const shareMul uint32 = 0x9e3779b1 // odd ⇒ invertible mod 2^32
+const shareKindBits = 3            // 3-bit kind in the low bits (up to 7 kinds)
+const shareKindMask uint32 = (1 << shareKindBits) - 1
 
 var shareMulInv = modInverse32(shareMul)
 
-var shareKindCode = map[string]uint32{"sale": 1, "rent": 2, "land": 3}
-var shareCodeKind = map[uint32]string{1: "sale", 2: "rent", 3: "land"}
+// "plot" = a cadastre habitat plot (shareable even when it isn't a listing).
+var shareKindCode = map[string]uint32{"sale": 1, "rent": 2, "land": 3, "plot": 4}
+var shareCodeKind = map[uint32]string{1: "sale", 2: "rent", 3: "land", 4: "plot"}
 
 // modInverse32 returns a^-1 mod 2^32 for odd a (extended Euclid).
 func modInverse32(a uint32) uint32 {
@@ -37,10 +40,10 @@ func modInverse32(a uint32) uint32 {
 // EncodeShareCode turns (kind, id) into an opaque 7-char code.
 func EncodeShareCode(kind string, id uint32) string {
 	kc, ok := shareKindCode[kind]
-	if !ok || id == 0 || id >= (1<<30) {
+	if !ok || id == 0 || id >= (1<<29) {
 		return fmt.Sprintf("%d", id)
 	}
-	scrambled := (id*4 + kc) * shareMul // uint32 overflow = mod 2^32
+	scrambled := (id*(1<<shareKindBits) + kc) * shareMul // uint32 overflow = mod 2^32
 	var b [shareCodeLen]byte
 	n := scrambled
 	for i := shareCodeLen - 1; i >= 0; i-- {
@@ -71,8 +74,8 @@ func DecodeShareCode(code string) (kind string, id uint32, ok bool) {
 		n = n*32 + uint32(idx)
 	}
 	payload := n * shareMulInv
-	k, kok := shareCodeKind[payload&3]
-	pid := payload >> 2
+	k, kok := shareCodeKind[payload&shareKindMask]
+	pid := payload >> shareKindBits
 	if !kok || pid == 0 {
 		return "", 0, false
 	}

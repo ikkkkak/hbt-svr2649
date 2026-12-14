@@ -648,8 +648,13 @@ func GetHabitatPlotsBySector(ctx iris.Context) {
 	mapMode := ctx.URLParam("map") == "true" || ctx.URLParam("map") == "1"
 	liteMode := ctx.URLParam("lite") == "true" || ctx.URLParam("lite") == "1"
 
+	// Bind to the request context: if the client gives up, Postgres cancels the
+	// query and the connection is freed, so a slow sector load can't pile up and
+	// exhaust the pool (which otherwise 502s map tiles too) under load.
+	db := storage.DB.WithContext(ctx.Request().Context())
+
 	var total int64
-	storage.DB.Model(&models.HabitatPlot{}).Where("sector_id = ?", uint(sectorID)).Count(&total)
+	db.Model(&models.HabitatPlot{}).Where("sector_id = ?", uint(sectorID)).Count(&total)
 
 	forSaleJoin := habitatForSaleJoinSQL
 	forSaleExpr := habitatForSaleSelectExpr()
@@ -664,7 +669,7 @@ func GetHabitatPlotsBySector(ctx iris.Context) {
 	if fetchAll {
 		const maxAll = 20000
 		var plots []models.HabitatPlot
-		q := storage.DB.Model(&models.HabitatPlot{}).
+		q := db.Model(&models.HabitatPlot{}).
 			Joins(forSaleJoin).
 			Where("sector_id = ?", uint(sectorID)).
 			Select(plotSelect).
@@ -677,7 +682,7 @@ func GetHabitatPlotsBySector(ctx iris.Context) {
 			ctx.JSON(iris.Map{"error": "Failed to fetch plots"})
 			return
 		}
-		fillHabitatPlotsDerivedFields(storage.DB, plots)
+		fillHabitatPlotsDerivedFields(db, plots)
 		enrichHabitatPlotsWithPlanSector(plots, uint(sectorID))
 		ctx.JSON(iris.Map{
 			"success": true,
@@ -702,7 +707,7 @@ func GetHabitatPlotsBySector(ctx iris.Context) {
 	offset := (page - 1) * limit
 
 	var plots []models.HabitatPlot
-	if err := storage.DB.Model(&models.HabitatPlot{}).
+	if err := db.Model(&models.HabitatPlot{}).
 		Joins(forSaleJoin).
 		Where("sector_id = ?", uint(sectorID)).
 		Select(plotSelect).
@@ -713,7 +718,7 @@ func GetHabitatPlotsBySector(ctx iris.Context) {
 		ctx.JSON(iris.Map{"error": "Failed to fetch plots"})
 		return
 	}
-	fillHabitatPlotsDerivedFields(storage.DB, plots)
+	fillHabitatPlotsDerivedFields(db, plots)
 	enrichHabitatPlotsWithPlanSector(plots, uint(sectorID))
 	ctx.JSON(iris.Map{
 		"success": true,
@@ -874,7 +879,8 @@ func LookupHabitatPlotForListing(ctx iris.Context) {
 		return
 	}
 
-	plot, matchKind, findErr := findHabitatPlotInSector(sectorID, plotNumber, nil)
+	plot, matchKind, findErr := findHabitatPlotInSector(
+		storage.DB.WithContext(ctx.Request().Context()), sectorID, plotNumber, nil)
 	if findErr != nil {
 		ctx.StatusCode(http.StatusInternalServerError)
 		ctx.JSON(iris.Map{"error": "Failed to look up plot"})
@@ -920,7 +926,8 @@ func LookupHabitatPlotInSector(ctx iris.Context) {
 		}
 	}
 
-	plot, matchKind, findErr := findHabitatPlotInSector(uint(sectorID), plotNumber, subSectorID)
+	db := storage.DB.WithContext(ctx.Request().Context())
+	plot, matchKind, findErr := findHabitatPlotInSector(db, uint(sectorID), plotNumber, subSectorID)
 	if findErr != nil {
 		ctx.StatusCode(http.StatusInternalServerError)
 		ctx.JSON(iris.Map{"error": "Failed to look up plot"})
@@ -1186,38 +1193,34 @@ func resolveHabitatSectorIDForQuartier(quartierID uint) (sectorID uint, meta iri
 // sub-sector — without it, a sector that has Ilot subdivisions can return a
 // plot number that exists in a *different* sub-sector than the one the user
 // is actually browsing, which reads as a random/wrong result.
-func findHabitatPlotInSector(sectorID uint, plotNumber string, subSectorID *uint) (*models.HabitatPlot, string, error) {
+func findHabitatPlotInSector(db *gorm.DB, sectorID uint, plotNumber string, subSectorID *uint) (*models.HabitatPlot, string, error) {
 	pn := strings.TrimSpace(plotNumber)
 	if pn == "" {
 		return nil, "", nil
 	}
-	norm := normalizePlotNumber(pn)
+	if db == nil {
+		db = storage.DB
+	}
 
-	var plot models.HabitatPlot
-	forSaleJoin := `
-		LEFT JOIN (
-			SELECT DISTINCT habitat_plot_id
-			FROM landmarks
-			WHERE habitat_plot_id IS NOT NULL
-			  AND is_verified = TRUE
-			  AND is_published = TRUE
-			  AND status = 'verified'
-		) lm ON lm.habitat_plot_id = habitat_plots.id
-	`
-
-	applySubSectorScope := func(q *gorm.DB) *gorm.DB {
+	// base() builds the scoped query WITHOUT the for-sale join. The join used a
+	// LEFT JOIN over a DISTINCT subquery of all landmarks and, together with the
+	// function-on-column plot_number match, forced a scan that took tens of
+	// seconds and was crashing the box under concurrent use. is_for_sale is
+	// computed once below via the partial index instead.
+	base := func() *gorm.DB {
+		q := db.Model(&models.HabitatPlot{}).
+			Preload("Sector").Preload("Plan").Preload("SubSector").
+			Where("sector_id = ?", sectorID)
 		if subSectorID != nil && *subSectorID > 0 {
-			return q.Where("sub_sector_id = ?", *subSectorID)
+			q = q.Where("sub_sector_id = ?", *subSectorID)
 		}
 		return q
 	}
 
-	// When no sub-area is specified, a plot number can be ambiguous: the same
-	// number may exist directly in the parent sector AND inside a sub-area.
-	// Prefer the PARENT-sector plot (sub_sector_id IS NULL) so an unscoped
-	// search returns the top-level plot, not the sub-area one. (`(x IS NULL)`
-	// is boolean; DESC puts TRUE/NULL-sub_sector rows first.)
-	applyParentFirstOrder := func(q *gorm.DB) *gorm.DB {
+	// When no sub-area is specified a plot number can be ambiguous (same number
+	// in the parent sector AND inside a sub-area). Prefer the PARENT-sector plot
+	// (sub_sector_id IS NULL) so an unscoped search returns the top-level one.
+	order := func(q *gorm.DB) *gorm.DB {
 		if subSectorID != nil && *subSectorID > 0 {
 			return q.Order("habitat_plots.id ASC")
 		}
@@ -1225,48 +1228,40 @@ func findHabitatPlotInSector(sectorID uint, plotNumber string, subSectorID *uint
 			Order("habitat_plots.id ASC")
 	}
 
-	err := applyParentFirstOrder(applySubSectorScope(storage.DB.Model(&models.HabitatPlot{}).
-		Joins(forSaleJoin).
-		Select(
-			"habitat_plots.*",
-			"CASE WHEN lm.habitat_plot_id IS NULL THEN FALSE ELSE TRUE END AS is_for_sale",
-		).
-		Preload("Sector").Preload("Plan").Preload("SubSector").
-		Where("sector_id = ?", sectorID).
-		Where("LOWER(REPLACE(TRIM(plot_number), ' ', '')) = ?", norm))).
-		First(&plot).Error
-	if err == nil {
-		ensureHabitatPlotPlanSector(&plot)
-		plots := []models.HabitatPlot{plot}
-		fillHabitatPlotsDerivedFields(storage.DB, plots)
-		plot = plots[0]
-		return &plot, "exact", nil
-	}
-	if err != gorm.ErrRecordNotFound {
-		return nil, "", err
-	}
-
-	err = applyParentFirstOrder(applySubSectorScope(storage.DB.Model(&models.HabitatPlot{}).
-		Joins(forSaleJoin).
-		Select(
-			"habitat_plots.*",
-			"CASE WHEN lm.habitat_plot_id IS NULL THEN FALSE ELSE TRUE END AS is_for_sale",
-		).
-		Preload("Sector").Preload("Plan").Preload("SubSector").
-		Where("sector_id = ?", sectorID).
-		Where("LOWER(TRIM(plot_number)) = LOWER(TRIM(?))", pn))).
-		First(&plot).Error
-	if err == nil {
-		ensureHabitatPlotPlanSector(&plot)
-		plots := []models.HabitatPlot{plot}
-		fillHabitatPlotsDerivedFields(storage.DB, plots)
-		plot = plots[0]
-		return &plot, "exact_trim", nil
+	var plot models.HabitatPlot
+	// 1) RAW equality first — this is what the (sector_id, sub_sector_id,
+	//    plot_number) / (sector_id, plot_number) index can actually serve, so it
+	//    is an index seek (milliseconds). Cadastre plot numbers are clean
+	//    ("90"), so this is the hit path.
+	matchKind := "exact"
+	err := order(base().Where("plot_number = ?", pn)).First(&plot).Error
+	if err == gorm.ErrRecordNotFound {
+		// 2) Normalized fallback (case / stray spaces) — only on a raw miss, so
+		//    the slow function scan runs rarely instead of every lookup.
+		norm := normalizePlotNumber(pn)
+		matchKind = "normalized"
+		err = order(base().Where("LOWER(REPLACE(TRIM(plot_number), ' ', '')) = ?", norm)).
+			First(&plot).Error
 	}
 	if err == gorm.ErrRecordNotFound {
 		return nil, "", nil
 	}
-	return nil, "", err
+	if err != nil {
+		return nil, "", err
+	}
+
+	ensureHabitatPlotPlanSector(&plot)
+	plots := []models.HabitatPlot{plot}
+	fillHabitatPlotsDerivedFields(db, plots)
+	plot = plots[0]
+	// is_for_sale via the partial index idx_landmarks_for_sale_plot — a single
+	// index-only existence check, not a join in the hot scan.
+	var forSale int64
+	db.Table("landmarks").
+		Where("habitat_plot_id = ? AND is_verified = TRUE AND is_published = TRUE AND status = 'verified'", plot.ID).
+		Limit(1).Count(&forSale)
+	plot.IsForSale = forSale > 0
+	return &plot, matchKind, nil
 }
 
 func normalizeLocationName(s string) string {
@@ -1302,13 +1297,19 @@ func locationNamesMatch(a, aAr, b, bAr string) bool {
 // GET /api/habitat/plots/{plotId}
 func GetHabitatPlot(ctx iris.Context) {
 	plotID, _ := strconv.ParseUint(ctx.Params().Get("plotId"), 10, 32)
+	// Bind every query to the HTTP request's context so that when the client
+	// gives up (its 15s timeout) the Postgres query is CANCELLED and the
+	// connection returns to the pool immediately — instead of running on for
+	// 70s+ holding a connection, which exhausts the pool and 502s everything
+	// (map tiles included) when the box is under load.
+	db := storage.DB.WithContext(ctx.Request().Context())
 	var plot models.HabitatPlot
 	// Fast PRIMARY-KEY lookup. The old query joined a `SELECT DISTINCT
 	// habitat_plot_id FROM landmarks …` subquery that got materialised on every
 	// single plot tap — a full landmarks scan that took ~15s. A plot tap must be
 	// instant, so the for-sale status is resolved separately below with an
 	// indexed existence check (landmarks.habitat_plot_id is indexed).
-	if err := storage.DB.
+	if err := db.
 		Preload("Sector").
 		Preload("Plan").
 		Preload("SubSector").
@@ -1319,7 +1320,7 @@ func GetHabitatPlot(ctx iris.Context) {
 	}
 
 	var forSale int64
-	storage.DB.Table("landmarks").
+	db.Table("landmarks").
 		Where("habitat_plot_id = ? AND is_verified = TRUE AND is_published = TRUE AND status = 'verified'", plot.ID).
 		Limit(1).
 		Count(&forSale)
@@ -1327,7 +1328,7 @@ func GetHabitatPlot(ctx iris.Context) {
 	ensureHabitatPlotPlanSector(&plot)
 	before := plot
 	plots := []models.HabitatPlot{plot}
-	fillHabitatPlotsDerivedFields(storage.DB, plots)
+	fillHabitatPlotsDerivedFields(db, plots)
 	plot = plots[0]
 	plot.IsForSale = forSale > 0
 	logHabitatPlotAPI("GET /api/habitat/plots/{plotId}", &before, &plot)

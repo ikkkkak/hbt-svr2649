@@ -8,6 +8,7 @@ import (
 	"apartments-clone-server/storage"
 
 	"github.com/kataras/iris/v12"
+	"gorm.io/gorm"
 )
 
 // GET /api/habitat/sectors/{sectorId}/plots/by-number/{plotNumber}
@@ -36,6 +37,9 @@ func GetHabitatPlotsBySectorAndNumber(ctx iris.Context) {
 		return
 	}
 	norm := normalizePlotNumber(plotNumber)
+	// Bind queries to the request context so a client timeout cancels them and
+	// frees the DB connection instead of leaving it running under load.
+	reqDB := storage.DB.WithContext(ctx.Request().Context())
 
 	type match struct {
 		ID            uint     `json:"id"`
@@ -50,33 +54,50 @@ func GetHabitatPlotsBySectorAndNumber(ctx iris.Context) {
 		IsForSale     bool     `json:"is_for_sale"`
 	}
 
+	// base query without the plot_number predicate. The for-sale subquery is
+	// index-only via idx_landmarks_for_sale_plot, and because the plot_number
+	// filter below is applied FIRST as a raw equality (index seek → the handful
+	// of matching rows), the join only touches those rows — not a full scan.
+	base := func() *gorm.DB {
+		return reqDB.
+			Table("habitat_plots AS p").
+			Select(`p.id,
+				p.plot_number,
+				p.sub_sector_id,
+				COALESCE(p.sub_sector_code, '') AS sub_sector_code,
+				COALESCE(ss.name, '') AS sub_sector_name,
+				p.area_m2,
+				p.area_rounded,
+				p.centroid_lat,
+				p.centroid_lng,
+				CASE WHEN lm.habitat_plot_id IS NULL THEN FALSE ELSE TRUE END AS is_for_sale`).
+			Joins("LEFT JOIN habitat_sub_sectors ss ON ss.id = p.sub_sector_id").
+			Joins(`LEFT JOIN (
+				SELECT DISTINCT habitat_plot_id FROM landmarks
+				WHERE habitat_plot_id IS NOT NULL
+				  AND is_verified = TRUE AND is_published = TRUE AND status = 'verified'
+			) lm ON lm.habitat_plot_id = p.id`).
+			Where("p.sector_id = ?", uint(sectorID)).
+			Where("p.deleted_at IS NULL").
+			Order("p.sub_sector_code ASC NULLS LAST, p.id ASC")
+	}
+
 	var rows []match
-	if err := storage.DB.
-		Table("habitat_plots AS p").
-		Select(`p.id,
-			p.plot_number,
-			p.sub_sector_id,
-			COALESCE(p.sub_sector_code, '') AS sub_sector_code,
-			COALESCE(ss.name, '') AS sub_sector_name,
-			p.area_m2,
-			p.area_rounded,
-			p.centroid_lat,
-			p.centroid_lng,
-			CASE WHEN lm.habitat_plot_id IS NULL THEN FALSE ELSE TRUE END AS is_for_sale`).
-		Joins("LEFT JOIN habitat_sub_sectors ss ON ss.id = p.sub_sector_id").
-		Joins(`LEFT JOIN (
-			SELECT DISTINCT habitat_plot_id FROM landmarks
-			WHERE habitat_plot_id IS NOT NULL
-			  AND is_verified = TRUE AND is_published = TRUE AND status = 'verified'
-		) lm ON lm.habitat_plot_id = p.id`).
-		Where("p.sector_id = ?", uint(sectorID)).
-		Where("p.deleted_at IS NULL").
-		Where("LOWER(REPLACE(TRIM(p.plot_number), ' ', '')) = ?", norm).
-		Order("p.sub_sector_code ASC NULLS LAST, p.id ASC").
-		Scan(&rows).Error; err != nil {
+	// 1) RAW equality — served by the (sector_id, …, plot_number) index.
+	if err := base().Where("p.plot_number = ?", plotNumber).Scan(&rows).Error; err != nil {
 		ctx.StatusCode(http.StatusInternalServerError)
 		ctx.JSON(iris.Map{"error": "Failed to look up plots"})
 		return
+	}
+	// 2) Normalized fallback (case / stray spaces) only when raw found nothing.
+	if len(rows) == 0 {
+		if err := base().
+			Where("LOWER(REPLACE(TRIM(p.plot_number), ' ', '')) = ?", norm).
+			Scan(&rows).Error; err != nil {
+			ctx.StatusCode(http.StatusInternalServerError)
+			ctx.JSON(iris.Map{"error": "Failed to look up plots"})
+			return
+		}
 	}
 
 	ctx.JSON(iris.Map{

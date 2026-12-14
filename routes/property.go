@@ -302,6 +302,14 @@ func GetProperty(ctx iris.Context) {
 	redactRentPropertyHostNote(property, optionalAuthUserID(ctx))
 	redactRentPropertyBrokerProfile(property)
 
+	// Attach the property's rent tour video (approved, else pending) so the
+	// details screen can surface it — the discovery/list endpoints already do
+	// this, but the single-property detail endpoint previously did not, which
+	// is why a freshly-uploaded listing video never appeared for users.
+	items := []models.Property{*property}
+	attachApprovedListingVideos(items)
+	property.ListingVideo = items[0].ListingVideo
+
 	ctx.JSON(property)
 }
 

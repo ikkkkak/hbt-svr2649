@@ -253,6 +253,50 @@ func ShareOGPage(ctx iris.Context) {
 				desc = "Land · " + loc
 			}
 		}
+	case "plot":
+		// A cadastre plot (habitat_plots) — shareable even when not a listing.
+		var pl models.HabitatPlot
+		if storage.DB.Preload("Sector").Preload("Plan").Preload("SubSector").
+			First(&pl, id).Error == nil {
+			title, desc = habitatPlotOGText(&pl)
+		}
 	}
 	renderOG(ctx, title, desc, image, path)
+}
+
+// habitatPlotOGText builds the share-card title/description for a cadastre plot,
+// e.g. title "Plot 90 · ANCIEN_AEROPORT" and desc "Block 70_NC · 402 m² · Dar Naim".
+func habitatPlotOGText(pl *models.HabitatPlot) (title, desc string) {
+	plotNo := strings.TrimSpace(pl.PlotNumber)
+	sector := ""
+	if pl.Sector.Name != "" {
+		sector = strings.TrimSpace(pl.Sector.Name)
+	}
+	if plotNo != "" {
+		title = "Plot " + plotNo
+		if sector != "" {
+			title += " · " + sector
+		}
+	} else if sector != "" {
+		title = sector
+	} else {
+		title = "Cadastre plot"
+	}
+
+	parts := []string{}
+	if pl.SubSector != nil && strings.TrimSpace(pl.SubSector.Name) != "" {
+		parts = append(parts, "Block "+strings.TrimSpace(pl.SubSector.Name))
+	} else if strings.TrimSpace(pl.SubSectorCode) != "" {
+		parts = append(parts, "Block "+strings.TrimSpace(pl.SubSectorCode))
+	}
+	if pl.AreaM2 != nil && *pl.AreaM2 > 0 {
+		parts = append(parts, fmt.Sprintf("%.0f m²", *pl.AreaM2))
+	} else if pl.AreaRounded != nil && *pl.AreaRounded > 0 {
+		parts = append(parts, fmt.Sprintf("%d m²", *pl.AreaRounded))
+	}
+	if pl.Plan.Name != "" {
+		parts = append(parts, strings.TrimSpace(pl.Plan.Name))
+	}
+	desc = strings.Join(parts, " · ")
+	return title, desc
 }

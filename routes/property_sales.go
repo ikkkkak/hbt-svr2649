@@ -2029,7 +2029,8 @@ func GetPublishedProperties(ctx iris.Context) {
 
 	// Check if there are any filters - if no filters, try cache
 	hasFilters := ctx.URLParam("bedrooms") != "" || ctx.URLParam("bathrooms") != "" ||
-		ctx.URLParam("year_built") != "" || ctx.URLParam("city_id") != "" ||
+		ctx.URLParam("year_built") != "" || ctx.URLParam("min_year_built") != "" ||
+		ctx.URLParam("max_year_built") != "" || ctx.URLParam("city_id") != "" ||
 		ctx.URLParam("zone_id") != "" || ctx.URLParam("min_area") != "" ||
 		ctx.URLParam("max_area") != "" || ctx.URLParam("quartier_id") != "" ||
 		ctx.URLParam("min_price") != "" || ctx.URLParam("max_price") != "" ||
@@ -2157,6 +2158,19 @@ func GetPublishedProperties(ctx iris.Context) {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			fmt.Printf("🔍 GetPublishedProperties: Applying year_built filter: >= %d (excluding NULL/0 values)\n", n)
 			q = q.Where("property_sales.year_built >= ? AND property_sales.year_built > 0", n)
+		}
+	}
+	// Construction-year RANGE (min/max). Replaces the single-value year select
+	// on the client; both bounds exclude NULL/0 years. Applied alongside the
+	// legacy year_built param above (any combination narrows further).
+	if v := ctx.URLParam("min_year_built"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			q = q.Where("property_sales.year_built >= ? AND property_sales.year_built > 0", n)
+		}
+	}
+	if v := ctx.URLParam("max_year_built"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			q = q.Where("property_sales.year_built <= ? AND property_sales.year_built > 0", n)
 		}
 	}
 	if v := ctx.URLParam("country_id"); v != "" {

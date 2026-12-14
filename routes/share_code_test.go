@@ -10,11 +10,13 @@ func TestShareCodeMatchesClient(t *testing.T) {
 		id   uint32
 		code string
 	}{
-		{"sale", 14, "0X5M639"},
-		{"sale", 15, "2SKFZSD"},
-		{"rent", 14, "3C934GT"},
-		{"land", 9999, "2YWXKMF"},
-		{"sale", 1, "0BHAR3N"},
+		{"sale", 14, "3B7SDS1"},
+		{"sale", 15, "343H159"},
+		{"rent", 14, "1TB8C6J"},
+		{"land", 9999, "2GFEC0B"},
+		{"sale", 1, "27Z6HSS"},
+		{"plot", 603822, "2ETCJ9M"},
+		{"plot", 1, "1N9KD2C"},
 	}
 	for _, c := range cases {
 		got := EncodeShareCode(c.kind, c.id)
