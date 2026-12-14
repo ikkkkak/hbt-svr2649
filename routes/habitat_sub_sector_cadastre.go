@@ -23,9 +23,11 @@ type habitatSubSectorCadastreRow struct {
 }
 
 // GET /api/habitat/sub-sectors/{subSectorId}/cadastre
-// The whole cadastre (parcel outlines) of one sub-sector, compact. Plots with
-// no geometry are skipped; the request is bound to the HTTP context so a client
-// timeout cancels the query and frees the connection.
+// The whole cadastre (parcel outlines) of one sub-sector, compact. Loads through
+// the same model path as the batch geometry endpoint, so the stored geometry is
+// read exactly as the plot detail reads it. Plots without usable geometry are
+// skipped (no synthesized rectangles: only real boundaries are returned). The
+// request is bound to the HTTP context so a client timeout cancels the query.
 func GetHabitatSubSectorCadastre(ctx iris.Context) {
 	subSectorID, err := strconv.ParseUint(ctx.Params().Get("subSectorId"), 10, 32)
 	if err != nil || subSectorID == 0 {
@@ -35,21 +37,35 @@ func GetHabitatSubSectorCadastre(ctx iris.Context) {
 	}
 
 	db := storage.DB.WithContext(ctx.Request().Context())
-	var rows []habitatSubSectorCadastreRow
+	var plots []models.HabitatPlot
 	if err := db.Model(&models.HabitatPlot{}).
 		Select("habitat_plots.id, habitat_plots.plot_number, habitat_plots.geom_geojson, "+habitatForSaleSelectExpr()).
 		Joins(habitatForSaleJoinSQL).
-		Where("habitat_plots.sub_sector_id = ? AND habitat_plots.geom_geojson IS NOT NULL", uint(subSectorID)).
+		Where("habitat_plots.sub_sector_id = ?", uint(subSectorID)).
 		Order("habitat_plots.id").
-		Scan(&rows).Error; err != nil {
+		Find(&plots).Error; err != nil {
 		ctx.StatusCode(http.StatusInternalServerError)
 		ctx.JSON(iris.Map{"error": "Failed to fetch sub-sector cadastre"})
 		return
 	}
 
+	rows := make([]habitatSubSectorCadastreRow, 0, len(plots))
+	for i := range plots {
+		p := &plots[i]
+		if !geomJSONLooksUsable(p.GeomGeoJSON) {
+			continue
+		}
+		rows = append(rows, habitatSubSectorCadastreRow{
+			ID:          p.ID,
+			PlotNumber:  p.PlotNumber,
+			IsForSale:   p.IsForSale,
+			GeomGeoJSON: p.GeomGeoJSON,
+		})
+	}
+
 	ctx.JSON(iris.Map{
 		"success": true,
 		"data":    rows,
-		"meta":    iris.Map{"count": len(rows)},
+		"meta":    iris.Map{"count": len(rows), "total_plots": len(plots)},
 	})
 }
