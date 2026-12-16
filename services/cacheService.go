@@ -398,7 +398,16 @@ func (cs *CacheService) InvalidateVideoFeedCaches(ctx context.Context) error {
 
 // InvalidatePropertySalesCaches invalidates property sales caches
 func (cs *CacheService) InvalidatePropertySalesCaches(ctx context.Context) error {
-	return cs.DeletePattern(ctx, "property:sales:*")
+	// Lists, plus the anonymous sale video feed and smart feed: a deactivated,
+	// rejected or deleted sale must vanish from the video feed immediately.
+	err := cs.DeletePattern(ctx, "property:sales:*")
+	if e := cs.DeletePattern(ctx, "feed:property-sale-videos:*"); err == nil {
+		err = e
+	}
+	if e := cs.DeletePattern(ctx, "feed:property-sales:smart:*"); err == nil {
+		err = e
+	}
+	return err
 }
 
 // Close closes the Redis connection

@@ -232,6 +232,7 @@ func main() {
 	websocketHub.InitHub()
 	// Unified user-based realtime hub (direct messages + inbox updates)
 	realtime.StartUserHubRedisSubscriber()
+	realtime.StartPublicHubRedisSubscriber()
 	videoprocessing.StartWorkers(storage.DB)
 	videoprocessing.StartSlideshowWorkers(storage.DB)
 	videoprocessing.LogSlideshowStartupStatus()
@@ -595,6 +596,8 @@ func main() {
 
 		// User Profile routes
 		user.Get("/profile", accessTokenVerifierMiddleware, utils.UserIDFromTokenMiddleware, routes.GetUserProfile)
+		// Profile photo only (any signed-in user; never touches other profile fields).
+		user.Put("/avatar", accessTokenVerifierMiddleware, utils.UserIDFromTokenMiddleware, routes.UpdateUserAvatar)
 		user.Post("/profile", accessTokenVerifierMiddleware, routes.CreateOrUpdateUserProfile)
 		user.Put("/profile", accessTokenVerifierMiddleware, routes.CreateOrUpdateUserProfile)
 		user.Delete("/profile", accessTokenVerifierMiddleware, routes.DeleteUserProfile)
@@ -633,6 +636,8 @@ func main() {
 
 		// Public routes (inbox uses optional auth for read status)
 		storiesParty.Get("/inbox", optionalAuthMiddleware, routes.GetStoriesInbox)
+		// Public realtime: new/deleted stories pushed to every app, logged in or not.
+		storiesParty.Get("/ws", routes.StoriesWS)
 		storiesParty.Get("/{userId:uint}", routes.GetUserStories)
 	}
 
@@ -747,6 +752,7 @@ func main() {
 		admin.Get("/videos/{id:uint}", routes.AdminGetVideo)
 		admin.Patch("/videos/{id:uint}/status", routes.AdminUpdateVideoStatus)
 		admin.Post("/videos/{id:uint}/force_unpublish", routes.AdminForceUnpublishVideo)
+		admin.Delete("/videos/{id:uint}", routes.AdminDeleteVideo)
 		admin.Get("/videos/{id:uint}/comments", routes.AdminListVideoComments)
 		admin.Delete("/videos/{id:uint}/comments/{comment_id:uint}", routes.AdminDeleteVideoComment)
 		// Promotional videos management

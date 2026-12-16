@@ -52,6 +52,7 @@ func DeactivatePropertySale(ctx iris.Context) {
 
 	// Deactivate property
 	storage.DB.Model(&property).Update("is_deactivated", true)
+	invalidateSaleCaches(property.ID)
 	log.Printf("✅ Property %d deactivated by user %d", propertyID, userID)
 
 	ctx.JSON(iris.Map{"success": true, "message": "Property deactivated successfully"})
@@ -100,6 +101,7 @@ func ReactivatePropertySale(ctx iris.Context) {
 
 	// Reactivate property
 	storage.DB.Model(&property).Update("is_deactivated", false)
+	invalidateSaleCaches(property.ID)
 	log.Printf("✅ Property %d reactivated by user %d", propertyID, userID)
 
 	ctx.JSON(iris.Map{"success": true, "message": "Property reactivated successfully"})
@@ -148,6 +150,7 @@ func DeletePropertySale(ctx iris.Context) {
 
 	// Soft delete (GORM handles this with DeletedAt)
 	storage.DB.Delete(&property)
+	invalidateSaleCaches(property.ID)
 	log.Printf("✅ Property %d marked for deletion by user %d (will be permanently deleted in 15 days)", propertyID, userID)
 
 	ctx.JSON(iris.Map{"success": true, "message": "Property marked for deletion. It will be permanently deleted in 15 days."})

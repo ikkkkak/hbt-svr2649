@@ -191,8 +191,9 @@ func (s *RecommendationService) computeFeed(opt GetFeedOptions) ([]FeedItem, err
 	}
 	sq := storage.DB.Model(&models.PropertySale{}).
 		Select("property_sales.id, property_sales.view_count as views, property_sales.created_at").
-		Where("(status = ? OR is_published = ?) AND (videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null')", "published", true).
-		Where("COALESCE(is_deactivated,?) = ? AND COALESCE(is_sold,?) = ?", false, false, false)
+		Where(models.SaleInVideoFeedSQL).
+		Where("videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'").
+		Where("COALESCE(is_sold,?) = ?", false, false)
 	if len(excludePropertySaleIDs) > 0 {
 		sq = sq.Where("property_sales.id NOT IN ?", excludePropertySaleIDs)
 	}

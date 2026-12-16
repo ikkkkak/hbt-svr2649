@@ -1309,6 +1309,9 @@ func AdminDeletePropertySale(ctx iris.Context) {
 		if err := tx.Unscoped().Where("property_id = ?", id).Delete(&models.PropertyOffer{}).Error; err != nil {
 			return err
 		}
+		if err := deleteSaleSideTables(tx, id); err != nil {
+			return err
+		}
 		if err := tx.Unscoped().Delete(&models.PropertySale{}, id).Error; err != nil {
 			return err
 		}
@@ -1320,6 +1323,7 @@ func AdminDeletePropertySale(ctx iris.Context) {
 		return
 	}
 
+	invalidateSaleCaches(id)
 	log.Printf("✅ Property sale %d permanently deleted by admin", id)
 	ctx.JSON(iris.Map{"success": true, "message": "Property sale deleted successfully"})
 }
@@ -1845,7 +1849,9 @@ func AdminVerifyProperty(ctx iris.Context) {
 		property.Status = "verified"
 		property.VerifiedAt = &[]time.Time{time.Now()}[0]
 	} else {
+		// Rejected: back to draft AND off the public site (feed, lists, details).
 		property.Status = "draft"
+		property.IsPublished = false
 		property.VerifiedAt = nil
 	}
 
@@ -1854,6 +1860,7 @@ func AdminVerifyProperty(ctx iris.Context) {
 		ctx.JSON(iris.Map{"error": "Failed to verify property"})
 		return
 	}
+	invalidateSaleCaches(property.ID)
 
 	ctx.JSON(iris.Map{
 		"message":  "Property verification updated successfully",

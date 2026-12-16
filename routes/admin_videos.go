@@ -156,6 +156,34 @@ func AdminForceUnpublishVideo(ctx iris.Context) {
 	ctx.JSON(iris.Map{"data": v})
 }
 
+// DELETE /admin/videos/:id — removes a user-uploaded video from the app
+// (soft delete, like the owner's own delete: it disappears from every feed and
+// can be restored from the database if done by mistake).
+func AdminDeleteVideo(ctx iris.Context) {
+	id, err := ctx.Params().GetUint("id")
+	if err != nil || id == 0 {
+		utils.JSONError(ctx, http.StatusBadRequest, "invalid_id", "invalid id")
+		return
+	}
+	var v models.Video
+	if err := storage.DB.First(&v, id).Error; err != nil {
+		utils.JSONError(ctx, http.StatusNotFound, "not_found", "video not found")
+		return
+	}
+	if err := storage.DB.Delete(&v).Error; err != nil {
+		utils.JSONError(ctx, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
+	go func() {
+		bgCtx := context.Background()
+		cacheService := services.NewCacheService(storage.Redis)
+		videoFeedCache := services.NewVideoFeedCacheService(cacheService, services.DefaultCacheConfig())
+		_ = videoFeedCache.InvalidateVideoFeed(bgCtx)
+	}()
+	utils.Audit(ctx, "video.delete", "video", v.ID, v, nil)
+	ctx.JSON(iris.Map{"success": true})
+}
+
 // GET /admin/videos/:id/comments
 func AdminListVideoComments(ctx iris.Context) {
 	id, err := ctx.Params().GetUint("id")

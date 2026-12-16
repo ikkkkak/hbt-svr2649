@@ -303,7 +303,7 @@ func GetPropertySaleVideoFeed(ctx iris.Context) {
 
 	// Base: property sales that have videos
 	query := storage.DB.Model(&models.PropertySale{}).
-		Where("(status = ? OR is_published = ? OR status IS NULL) AND COALESCE(is_deactivated, false) = ?", "published", true, false).
+		Where(models.SaleInVideoFeedSQL).
 		Where(`(
 			(property_sales.videos IS NOT NULL AND property_sales.videos::text NOT IN ('[]','null',''))
 			OR EXISTS (SELECT 1 FROM property_sale_videos psv WHERE psv.property_sale_id = property_sales.id AND psv.deleted_at IS NULL)

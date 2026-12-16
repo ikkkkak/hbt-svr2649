@@ -162,6 +162,7 @@ func UploadStory(ctx iris.Context) {
 		ctx.StopWithStatus(http.StatusInternalServerError)
 		return
 	}
+	publishStoryEvent("story:created", story.UserID, story.ID)
 	ctx.StatusCode(http.StatusCreated)
 	ctx.JSON(story)
 }
@@ -516,6 +517,7 @@ func DeleteStory(ctx iris.Context) {
 	}
 
 	fmt.Printf("[stories] deleteStory: user %d successfully deleted story %d\n", userID, storyId)
+	publishStoryEvent("story:deleted", userID, storyId)
 	ctx.StatusCode(http.StatusNoContent)
 }
 

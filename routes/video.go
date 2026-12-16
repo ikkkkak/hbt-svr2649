@@ -461,7 +461,7 @@ func GetVideoFeed(ctx iris.Context) {
 		// ENGINEERED SORTING: Use composite score with randomness (same as main feed)
 		// This ensures variety and prevents same-video-first problem
 		fallbackQuery := storage.DB.Model(&models.PropertySale{}).
-			Where("(status = 'published' OR is_published = true OR status IS NULL) AND videos IS NOT NULL AND COALESCE(is_deactivated, false) = false").
+			Where(models.SaleInVideoFeedSQL).Where("videos IS NOT NULL").
 			Order(`(
 				0.4 * GREATEST(0, 1.0 - EXTRACT(EPOCH FROM (NOW() - property_sales.created_at)) / 86400.0 / 30.0) +
 				0.4 * 0.5 +
@@ -1721,7 +1721,7 @@ func GetUnseenVideos(ctx iris.Context) {
 		// Count property sale videos in last 30 days
 		var totalActiveSaleVideos int64
 		storage.DB.Model(&models.PropertySale{}).
-			Where("(status = ? OR is_published = ? OR status IS NULL) AND videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'", "published", true).
+			Where(models.SaleInVideoFeedSQL).Where("videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'").
 			Where("created_at >= ?", thirtyDaysAgo).
 			Count(&totalActiveSaleVideos)
 
@@ -1741,7 +1741,7 @@ func GetUnseenVideos(ctx iris.Context) {
 
 		var newestPropertySale models.PropertySale
 		storage.DB.Model(&models.PropertySale{}).
-			Where("(status = ? OR is_published = ? OR status IS NULL) AND videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'", "published", true).
+			Where(models.SaleInVideoFeedSQL).Where("videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'").
 			Where("created_at >= ?", thirtyDaysAgo).
 			Order("created_at DESC").
 			First(&newestPropertySale)
@@ -1818,7 +1818,7 @@ func GetUnseenVideos(ctx iris.Context) {
 	// Property sale videos are stored in PropertySale.Videos array
 	// We need to find property sales that have videos and were created/updated after lastViewedAt
 	propertySaleQuery := storage.DB.Model(&models.PropertySale{}).
-		Where("(status = ? OR is_published = ? OR status IS NULL) AND videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'", "published", true).
+		Where(models.SaleInVideoFeedSQL).Where("videos IS NOT NULL AND videos::text != '[]' AND videos::text != 'null'").
 		Where("created_at > ?", lastViewedAt)
 
 	if userID != nil {
