@@ -31,7 +31,7 @@ func StartSlideshowWorkers(db *gorm.DB) {
 		if ff := ffmpegPath(); ff == "" {
 			log.Printf("❌ slideshow DISABLED: ffmpeg not found — set FFMPEG_PATH or install ffmpeg (land/sale auto-videos will not generate)")
 		} else {
-			log.Printf("✅ slideshow: ffmpeg=%s font=%s", ff, slideshowFontPath())
+			log.Printf("✅ slideshow: ffmpeg=%s font=%s", ff, slideshowFontsStatus())
 		}
 		n := slideshowWorkerCount()
 		for i := 0; i < n; i++ {
@@ -81,7 +81,7 @@ func LogSlideshowStartupStatus() {
 		return
 	}
 	log.Printf("✅ SLIDESHOW READY: ffmpeg=%s font=%s backfill=%v workers=%d",
-		ffmpegPath(), slideshowFontPath(), slideshowBackfillEnabled(), slideshowWorkerCount())
+		ffmpegPath(), slideshowFontsStatus(), slideshowBackfillEnabled(), slideshowWorkerCount())
 }
 
 func ffmpegDeployHints() []string {
@@ -337,13 +337,28 @@ func ProcessSlideshowJob(ctx context.Context, db *gorm.DB, jobID uint) error {
 
 	updateJob("processing", 35, "", "")
 	musicPath := ""
-	if track := pickMusicTrack(db, job.PropertyType); track != nil && strings.TrimSpace(track.FileURL) != "" {
-		job.MusicTrackID = &track.ID
-		_ = db.Model(&job).Update("music_track_id", track.ID).Error
-		mp3 := filepath.Join(workDir, "music.mp3")
-		if err := downloadFile(ctx, track.FileURL, mp3); err == nil {
-			musicPath = mp3
+	category := musicCategoryForPropertyType(job.PropertyType)
+	if job.EntityType == "land" {
+		category = "land"
+	}
+	if track := pickMusicTrack(db, category, job.EntityID); track != nil {
+		ext := strings.ToLower(filepath.Ext(strings.Split(track.FileURL, "?")[0]))
+		switch ext {
+		case ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac":
+		default:
+			ext = ".mp3"
 		}
+		audio := filepath.Join(workDir, "music"+ext)
+		if err := downloadFile(ctx, track.FileURL, audio); err == nil {
+			musicPath = audio
+			job.MusicTrackID = &track.ID
+			_ = db.Model(&job).Update("music_track_id", track.ID).Error
+			log.Printf("🎵 slideshow job %d: music #%d %q (%s)", jobID, track.ID, track.Title, track.Category)
+		} else {
+			log.Printf("⚠️ slideshow job %d: music #%d download failed: %v — rendering without music", jobID, track.ID, err)
+		}
+	} else {
+		log.Printf("⚠️ slideshow job %d: no active track with a file in music library (category %q) — silent video", jobID, category)
 	}
 
 	outPath := filepath.Join(workDir, "slideshow.mp4")
@@ -359,7 +374,7 @@ func ProcessSlideshowJob(ctx context.Context, db *gorm.DB, jobID uint) error {
 		Price:       job.OverlayPrice,
 		PlotNumber:  job.OverlayPlotNumber,
 		CTA:         job.OverlayCTA,
-		SecPerSlide: slideshowSecPerSlide,
+		SecPerSlide: 0, // automatic by photo count
 	}); err != nil {
 		updateJob("failed", 0, err.Error(), "")
 		return err
@@ -496,19 +511,32 @@ func formatLandmarkPlotNumber(lm models.Landmark) string {
 	return "Plot #" + p
 }
 
-func pickMusicTrack(db *gorm.DB, propertyType string) *models.MusicTrack {
-	category := musicCategoryForPropertyType(propertyType)
-	var track models.MusicTrack
-	q := db.Where("is_active = ? AND file_url <> ''", true)
-	if err := q.Where("category = ?", category).Order("sort_order ASC, id ASC").First(&track).Error; err == nil {
-		return &track
+// pickMusicTrack chooses a song from the music library (music_tracks): active
+// tracks with a file in the wanted category, else "default", else any active
+// track. Rotates through the matching tracks by seed (listing id) so listings
+// don't all get the same song. Each lookup is a FRESH query (reusing one GORM
+// chain stacked the category conditions, so the fallbacks could never match).
+func pickMusicTrack(db *gorm.DB, category string, seed uint) *models.MusicTrack {
+	find := func(cat string) []models.MusicTrack {
+		var tracks []models.MusicTrack
+		q := db.Model(&models.MusicTrack{}).
+			Where("is_active = ? AND TRIM(COALESCE(file_url, '')) <> ''", true)
+		if cat != "" {
+			q = q.Where("LOWER(category) = ?", strings.ToLower(cat))
+		}
+		if err := q.Order("sort_order ASC, id ASC").Find(&tracks).Error; err != nil {
+			return nil
+		}
+		return tracks
 	}
-	if err := q.Where("category = ?", "default").Order("sort_order ASC, id ASC").First(&track).Error; err == nil {
-		return &track
-	}
-	if err := db.Where("is_active = ? AND file_url <> ''", true).
-		Order("sort_order ASC, id ASC").First(&track).Error; err == nil {
-		return &track
+	for _, cat := range []string{category, "default", ""} {
+		if tracks := find(cat); len(tracks) > 0 {
+			t := tracks[int(seed%uint(len(tracks)))]
+			return &t
+		}
+		if cat == "" {
+			break
+		}
 	}
 	return nil
 }

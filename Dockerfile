@@ -5,7 +5,8 @@
 #   Build path = .  (or apartmentscloneserver if repo root is parent)
 FROM golang:1.25-alpine
 
-RUN apk add --no-cache ffmpeg ttf-dejavu ca-certificates \
+# fontconfig + Noto Sans (+Arabic): listing-video titles (libass shaping, RTL, font fallback).
+RUN apk add --no-cache ffmpeg ttf-dejavu font-noto font-noto-arabic fontconfig ca-certificates \
 	&& ffmpeg -version
 
 ENV FFMPEG_PATH=/usr/bin/ffmpeg

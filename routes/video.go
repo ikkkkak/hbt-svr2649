@@ -226,7 +226,7 @@ func GetVideoFeed(ctx iris.Context) {
 	// Base query (non-promotional videos only; promotional handled separately)
 	baseQuery := storage.DB.Model(&models.Video{}).
 		Where("COALESCE(videos.is_promotional, ?) = ?", false, false).
-		Joins("LEFT JOIN properties ON videos.property_id = properties.id").
+		Joins("LEFT JOIN properties ON videos.property_id = properties.id AND properties.deleted_at IS NULL").
 		Where("properties.id IS NOT NULL AND COALESCE(properties.is_active, ?) = ?", true, true).
 		Where("LOWER(COALESCE(videos.status, 'pending')) = ?", "approved").
 		Where("COALESCE(videos.is_flagged, ?) = ?", false, false).
@@ -302,7 +302,10 @@ func GetVideoFeed(ctx iris.Context) {
 		}
 	}
 
-	// Apply exclusion to base query
+	// Apply exclusion to base query. seenBase keeps the query WITHOUT the
+	// recently-seen exclusion so the first page can be topped up below.
+	baseQuery = baseQuery.Session(&gorm.Session{})
+	seenBase := baseQuery
 	if len(excludedVideoIDs) > 0 {
 		baseQuery = baseQuery.Where("videos.id NOT IN ?", excludedVideoIDs)
 	}
@@ -399,6 +402,19 @@ func GetVideoFeed(ctx iris.Context) {
 			nextCursor = fmt.Sprintf("%d", selectedVideos[len(selectedVideos)-1].ID)
 		} else {
 			nextCursor = ""
+		}
+	}
+
+	// Never leave the first page empty just because the user already saw these
+	// videos in the last 2 hours: with few rent videos that hid them all.
+	// Previously-seen videos go after the unseen ones.
+	if cursor == "" && offset == 0 && len(excludedVideoIDs) > 0 && len(selectedVideos) < limit {
+		var seenVideos []models.Video
+		if err := seenBase.Where("videos.id IN ?", excludedVideoIDs).
+			Order(orderClause).Limit(limit - len(selectedVideos)).
+			Find(&seenVideos).Error; err == nil && len(seenVideos) > 0 {
+			fmt.Printf("🔁 Topping up first page with %d recently seen videos\n", len(seenVideos))
+			selectedVideos = append(selectedVideos, seenVideos...)
 		}
 	}
 
@@ -1711,7 +1727,7 @@ func GetUnseenVideos(ctx iris.Context) {
 		
 		var totalActiveRentVideos int64
 		storage.DB.Model(&models.Video{}).
-			Joins("LEFT JOIN properties ON videos.property_id = properties.id").
+			Joins("LEFT JOIN properties ON videos.property_id = properties.id AND properties.deleted_at IS NULL").
 			Where("videos.created_at >= ?", thirtyDaysAgo).
 			Where("properties.id IS NOT NULL AND COALESCE(properties.is_active, ?) = ?", true, true).
 			Where("(videos.status IS NULL OR LOWER(videos.status) <> ?)", "rejected").
@@ -1731,7 +1747,7 @@ func GetUnseenVideos(ctx iris.Context) {
 		// Get newest video for preview
 		var newestVideo models.Video
 		storage.DB.Model(&models.Video{}).
-			Joins("LEFT JOIN properties ON videos.property_id = properties.id").
+			Joins("LEFT JOIN properties ON videos.property_id = properties.id AND properties.deleted_at IS NULL").
 			Where("videos.created_at >= ?", thirtyDaysAgo).
 			Where("properties.id IS NOT NULL AND COALESCE(properties.is_active, ?) = ?", true, true).
 			Where("(videos.status IS NULL OR LOWER(videos.status) <> ?)", "rejected").
@@ -1787,7 +1803,7 @@ func GetUnseenVideos(ctx iris.Context) {
 	var unseenCount int64
 
 	rentQuery := storage.DB.Model(&models.Video{}).
-		Joins("LEFT JOIN properties ON videos.property_id = properties.id").
+		Joins("LEFT JOIN properties ON videos.property_id = properties.id AND properties.deleted_at IS NULL").
 		Where("videos.created_at > ?", lastViewedAt).
 		Where("properties.id IS NOT NULL AND COALESCE(properties.is_active, ?) = ?", true, true).
 		Where("(videos.status IS NULL OR LOWER(videos.status) <> ?)", "rejected").
@@ -1997,7 +2013,7 @@ func GetTotalVideoCount(ctx iris.Context) {
 	var totalCount int64
 
 	storage.DB.Model(&models.Video{}).
-		Joins("LEFT JOIN properties ON videos.property_id = properties.id").
+		Joins("LEFT JOIN properties ON videos.property_id = properties.id AND properties.deleted_at IS NULL").
 		Where("properties.id IS NOT NULL AND COALESCE(properties.is_active, ?) = ?", true, true).
 		Where("(videos.status IS NULL OR LOWER(videos.status) <> ?)", "rejected").
 		Where("COALESCE(videos.is_flagged, ?) = ?", false, false).

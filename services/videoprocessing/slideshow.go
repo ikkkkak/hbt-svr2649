@@ -3,6 +3,9 @@ package videoprocessing
 import (
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"log"
 	"math"
 	"os"
@@ -10,14 +13,42 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 )
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Auto listing video ("slideshow") — vertical 1080×1920 clip, kept SIMPLE:
+//
+//   • the listing TITLE at the top (white, soft shadow, light dark fade behind)
+//   • every photo shown WHOLE (contain, never cropped) over a blurred copy of
+//     itself, with a gentle ≤5% push in/out
+//   • several photos → horizontal slider (slideleft push)
+//   • music from the music library (music_tracks), looped/trimmed to the video
+//     length, leading silence removed, faded in/out, loudness-normalised
+//
+// No price, plot, location, logo, badge or other overlays — by design.
+// Each photo is rendered once (near-lossless intermediate) and transitions,
+// fade, title and music are composed in ONE final encode.
+// ─────────────────────────────────────────────────────────────────────────────
+
 const (
-	slideshowWidth       = 1080
-	slideshowHeight      = 1920
-	slideshowFPS         = 30
+	slideshowWidth  = 1080
+	slideshowHeight = 1920
+	slideshowFPS    = 30
+
+	// slideshowSecPerSlide is the default per-photo duration for 2–3 photos.
 	slideshowSecPerSlide = 4.0
-	slideshowTransition  = 0.45
+	// slideshowTransition is the slider transition length between photos.
+	slideshowTransition = 0.6
+	// slideshowMaxZoom caps the gentle push so the photo is never "too zoomed".
+	slideshowMaxZoom = 1.05
+
+	// Photo box: the whole photo is fitted inside it (never cropped).
+	photoBoxW   = 1020
+	photoBoxH   = 1240
+	photoBoxTop = 470
+
+	topBandH = 560 // soft dark fade behind the title
 )
 
 // SlideshowInput is everything FFmpeg needs to render a vertical marketing clip.
@@ -31,101 +62,370 @@ type SlideshowInput struct {
 	Price       string
 	PlotNumber  string
 	CTA         string
-	SecPerSlide float64
+	SecPerSlide float64 // 0 = automatic (by photo count)
 }
 
-// GenerateSlideshowMP4 builds a 9:16 MP4 — letterbox for square/landscape photos, Ken Burns for portrait only.
+// GenerateSlideshowMP4 renders the clip to in.OutputPath.
 func GenerateSlideshowMP4(ctx context.Context, in SlideshowInput) error {
 	if len(in.ImagePaths) == 0 {
 		return fmt.Errorf("slideshow: no images")
-	}
-	if in.SecPerSlide <= 0 {
-		in.SecPerSlide = slideshowSecPerSlide
 	}
 	ffmpeg := ffmpegPath()
 	if ffmpeg == "" {
 		return fmt.Errorf("slideshow: ffmpeg not found (set FFMPEG_PATH)")
 	}
-
+	n := len(in.ImagePaths)
+	sec := in.SecPerSlide
+	if sec <= 0 {
+		sec = autoSecPerSlide(n)
+	}
+	total := slideshowTotalSeconds(n, sec)
 	workDir := filepath.Dir(in.OutputPath)
-	clips := make([]string, 0, len(in.ImagePaths))
+
+	clips := make([]string, 0, n)
 	for i, img := range in.ImagePaths {
-		clipPath := filepath.Join(workDir, fmt.Sprintf("slide_%03d.mp4", i))
-		if err := renderSlideClip(ctx, ffmpeg, img, clipPath, in.SecPerSlide, i); err != nil {
+		clip := filepath.Join(workDir, fmt.Sprintf("slide_%03d.mp4", i))
+		if err := renderSlide(ctx, ffmpeg, img, clip, sec, i); err != nil {
 			return fmt.Errorf("slide %d: %w", i+1, err)
 		}
-		clips = append(clips, clipPath)
+		clips = append(clips, clip)
 	}
 
-	mergedSilent := filepath.Join(workDir, "merged_silent.mp4")
-	if err := concatClipsWithFade(ctx, ffmpeg, clips, mergedSilent, in.SecPerSlide); err != nil {
-		return err
+	full := composeLayers{music: strings.TrimSpace(in.MusicPath)}
+	gradPNG := filepath.Join(workDir, "overlay_gradient.png")
+	if err := writeGradientPNG(gradPNG); err != nil {
+		log.Printf("⚠️ slideshow gradient png: %v", err)
+	} else {
+		full.gradient = gradPNG
 	}
-
-	withText := filepath.Join(workDir, "with_text.mp4")
-	if err := burnTextOverlays(ctx, ffmpeg, mergedSilent, withText, in); err != nil {
-		log.Printf("⚠️ slideshow drawtext skipped: %v", err)
-		withText = mergedSilent
+	assPath := filepath.Join(workDir, "overlay.ass")
+	if err := os.WriteFile(assPath, []byte(buildOverlayASS(in, n, sec, total)), 0644); err != nil {
+		log.Printf("⚠️ slideshow text overlay: %v", err)
+	} else {
+		full.ass = assPath
 	}
-
-	branded := filepath.Join(workDir, "branded.mp4")
-	wheelPNG := filepath.Join(workDir, "meskeny_wheel.png")
-	if err := writeSlideshowWheelPNG(wheelPNG); err != nil {
-		log.Printf("⚠️ slideshow wheel png: %v", err)
-		branded = withText
-	} else if err := overlayRotatingWheel(ctx, ffmpeg, withText, wheelPNG, branded); err != nil {
-		log.Printf("⚠️ slideshow wheel overlay skipped: %v", err)
-		branded = withText
+	// Degrade gracefully: full → photos+music → title without music → plain.
+	attempts := []composeLayers{full}
+	if full.music != "" {
+		attempts = append(attempts, composeLayers{music: full.music})
+		noMusic := full
+		noMusic.music = ""
+		attempts = append(attempts, noMusic)
 	}
+	attempts = append(attempts, composeLayers{})
 
-	if strings.TrimSpace(in.MusicPath) != "" {
-		if err := muxMusic(ctx, ffmpeg, branded, in.MusicPath, in.OutputPath); err != nil {
-			return err
+	var lastErr error
+	for i, layers := range attempts {
+		if err := composeFinal(ctx, ffmpeg, clips, sec, total, layers, in.OutputPath); err != nil {
+			lastErr = err
+			log.Printf("⚠️ slideshow compose attempt %d/%d failed: %v", i+1, len(attempts), err)
+			continue
+		}
+		if i > 0 {
+			log.Printf("⚠️ slideshow rendered with reduced design (attempt %d)", i+1)
 		}
 		return nil
 	}
-	return copyFile(branded, in.OutputPath)
+	// Last resort: hard cuts, no overlays.
+	if err := concatClipsSimple(ctx, ffmpeg, clips, in.OutputPath); err != nil {
+		return fmt.Errorf("slideshow compose failed: %v; concat: %w", lastErr, err)
+	}
+	return nil
 }
 
-// landscapeLetterboxThreshold: width/height >= this → fit entire image with black bars (no zoom crop).
-const landscapeLetterboxThreshold = 0.92
+// autoSecPerSlide: one photo gets a calm 7.5 s; more photos move faster.
+func autoSecPerSlide(n int) float64 {
+	switch {
+	case n <= 1:
+		return 7.5
+	case n <= 3:
+		return slideshowSecPerSlide
+	case n <= 6:
+		return 3.5
+	default:
+		return 3.0
+	}
+}
 
-func renderSlideClip(ctx context.Context, ffmpeg, imagePath, outPath string, durationSec float64, index int) error {
-	w, h, err := probeImageSize(ctx, imagePath)
-	if err != nil || w <= 0 || h <= 0 {
-		log.Printf("⚠️ slideshow: could not probe %s (%v) — using letterbox", filepath.Base(imagePath), err)
-		return renderLetterboxClip(ctx, ffmpeg, imagePath, outPath, durationSec)
+func slideshowTotalSeconds(n int, sec float64) float64 {
+	if n <= 1 {
+		return sec
+	}
+	return float64(n)*sec - float64(n-1)*slideshowTransition
+}
+
+// fitInBox returns the even-sized dimensions of an image of w×h fitted
+// entirely inside boxW×boxH (aspect preserved, never cropped).
+func fitInBox(w, h, boxW, boxH int) (int, int) {
+	if w <= 0 || h <= 0 {
+		return boxW, boxH
 	}
 	aspect := float64(w) / float64(h)
-	if aspect >= landscapeLetterboxThreshold {
-		return renderLetterboxClip(ctx, ffmpeg, imagePath, outPath, durationSec)
+	fw, fh := float64(boxW), float64(boxW)/aspect
+	if fh > float64(boxH) {
+		fh = float64(boxH)
+		fw = fh * aspect
 	}
-	return renderKenBurnsClip(ctx, ffmpeg, imagePath, outPath, durationSec, index)
+	even := func(v float64) int {
+		i := int(math.Round(v))
+		if i%2 == 1 {
+			i--
+		}
+		if i < 2 {
+			i = 2
+		}
+		return i
+	}
+	return even(fw), even(fh)
 }
 
-// renderLetterboxClip fits the full image inside 9:16 with black bars — no zoom (keeps plot details visible).
-func renderLetterboxClip(ctx context.Context, ffmpeg, imagePath, outPath string, durationSec float64) error {
-	vf := fmt.Sprintf(
-		"scale=%d:%d:force_original_aspect_ratio=decrease,"+
-			"pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,"+
-			"fps=%d,format=yuv420p",
+// zoomExpr alternates a gentle push-in / pull-out, capped at slideshowMaxZoom.
+func zoomExpr(index, frames int) string {
+	d := slideshowMaxZoom - 1
+	if index%2 == 0 {
+		return fmt.Sprintf("1+%.4f*on/%d", d, frames)
+	}
+	return fmt.Sprintf("%.4f-%.4f*on/%d", slideshowMaxZoom, d, frames)
+}
+
+// renderSlide renders one photo as a sec-long clip: blurred backdrop + the
+// whole photo centred in the photo box with a gentle push.
+func renderSlide(ctx context.Context, ffmpeg, imagePath, outPath string, sec float64, index int) error {
+	frames := int(math.Round(sec * slideshowFPS))
+	if frames < slideshowFPS {
+		frames = slideshowFPS
+	}
+
+	bg := fmt.Sprintf(
+		"[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"+
+			"scale=270:480,gblur=sigma=9,scale=%d:%d:flags=bicubic,"+
+			"eq=brightness=-0.10:saturation=1.12,setsar=1[bg]",
+		slideshowWidth, slideshowHeight, slideshowWidth, slideshowHeight,
 		slideshowWidth, slideshowHeight,
-		slideshowWidth, slideshowHeight,
-		slideshowFPS,
+	)
+
+	var fg string
+	w, h, err := probeImageSize(ctx, imagePath)
+	if err == nil && w > 0 && h > 0 {
+		fw, fh := fitInBox(w, h, photoBoxW, photoBoxH)
+		// Upscale 2× before zoompan so the slow push is smooth (no jitter).
+		fg = fmt.Sprintf(
+			"[1:v]scale=%d:%d:flags=lanczos,setsar=1,"+
+				"zoompan=z='%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d,setsar=1[fg]",
+			fw*2, fh*2, zoomExpr(index, frames), frames, fw, fh, slideshowFPS,
+		)
+	} else {
+		log.Printf("⚠️ slideshow: could not probe %s (%v) — static fit", filepath.Base(imagePath), err)
+		fg = fmt.Sprintf(
+			"[1:v]scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,"+
+				"loop=loop=-1:size=1,fps=%d[fg]",
+			photoBoxW, photoBoxH, slideshowFPS,
+		)
+	}
+
+	filter := bg + ";" + fg + ";" + fmt.Sprintf(
+		"[bg][fg]overlay=x=(W-w)/2:y=%d+(%d-h)/2:shortest=1,fps=%d,format=yuv420p[v]",
+		photoBoxTop, photoBoxH, slideshowFPS,
 	)
 	args := []string{
-		"-y", "-loop", "1", "-i", imagePath,
-		"-vf", vf,
-		"-t", fmt.Sprintf("%.3f", durationSec),
-		"-c:v", "libx264", "-preset", "medium", "-crf", "22",
+		"-y",
+		"-loop", "1", "-framerate", fmt.Sprint(slideshowFPS), "-t", fmt.Sprintf("%.3f", sec), "-i", imagePath,
+		"-i", imagePath,
+		"-filter_complex", filter,
+		"-map", "[v]",
+		"-t", fmt.Sprintf("%.3f", sec),
+		// Near-lossless intermediate: the only lossy encode is the final one.
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
 		"-pix_fmt", "yuv420p", "-an", outPath,
 	}
 	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("ffmpeg letterbox: %w: %s", err, trimFFmpegOut(out))
+		return fmt.Errorf("ffmpeg slide: %w: %s", err, trimFFmpegOut(out))
 	}
 	return nil
 }
+
+type composeLayers struct {
+	gradient string
+	ass      string
+	music    string
+}
+
+// composeFinal: slider transitions + top fade + title + music, one encode.
+func composeFinal(ctx context.Context, ffmpeg string, clips []string, sec, total float64, l composeLayers, outPath string) error {
+	args := []string{"-y"}
+	for _, c := range clips {
+		args = append(args, "-i", c)
+	}
+	idx := len(clips)
+
+	var f strings.Builder
+	cur := "[0:v]"
+	if len(clips) > 1 {
+		offset := sec - slideshowTransition
+		for i := 1; i < len(clips); i++ {
+			out := fmt.Sprintf("[x%d]", i)
+			fmt.Fprintf(&f, "%s[%d:v]xfade=transition=slideleft:duration=%.3f:offset=%.3f%s;",
+				cur, i, slideshowTransition, offset, out)
+			cur = out
+			offset += sec - slideshowTransition
+		}
+	}
+	fmt.Fprintf(&f, "%sfps=%d,format=yuv420p,setsar=1[base]", cur, slideshowFPS)
+	cur = "[base]"
+
+	if l.gradient != "" {
+		args = append(args, "-loop", "1", "-framerate", fmt.Sprint(slideshowFPS), "-i", l.gradient)
+		fmt.Fprintf(&f, ";[%d:v]format=rgba[grad];%s[grad]overlay=0:0:shortest=1:format=auto[g]", idx, cur)
+		cur = "[g]"
+		idx++
+	}
+	if l.ass != "" {
+		fmt.Fprintf(&f, ";%sass=filename='%s'[t]", cur, escapeFilterPath(l.ass))
+		cur = "[t]"
+	}
+	fmt.Fprintf(&f, ";%sformat=yuv420p[v]", cur)
+
+	hasAudio := false
+	if l.music != "" {
+		args = append(args, "-stream_loop", "-1", "-i", l.music)
+		fadeOut := math.Min(1.8, total/4)
+		fmt.Fprintf(&f, ";[%d:a]silenceremove=start_periods=1:start_threshold=-45dB,"+
+			"aresample=44100,atrim=duration=%.3f,asetpts=PTS-STARTPTS,"+
+			"afade=t=in:st=0:d=0.8,afade=t=out:st=%.3f:d=%.3f,"+
+			"loudnorm=I=-15:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo[a]",
+			idx, total, math.Max(0, total-fadeOut), fadeOut)
+		idx++
+		hasAudio = true
+	}
+
+	args = append(args, "-filter_complex", f.String(), "-map", "[v]")
+	if hasAudio {
+		args = append(args, "-map", "[a]", "-c:a", "aac", "-b:a", "160k", "-ar", "44100")
+	} else {
+		args = append(args, "-an")
+	}
+	args = append(args,
+		"-c:v", "libx264", "-preset", "medium", "-crf", "20",
+		"-profile:v", "high", "-pix_fmt", "yuv420p", "-r", fmt.Sprint(slideshowFPS),
+		"-t", fmt.Sprintf("%.3f", total),
+		"-movflags", "+faststart",
+		outPath,
+	)
+	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ffmpeg compose: %w: %s", err, trimFFmpegOut(out))
+	}
+	return nil
+}
+
+// ── Text overlay (ASS, rendered by libass: Arabic shaping + RTL + font fallback) ─
+
+func containsArabic(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Arabic, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// fontFor picks Noto Sans Arabic for Arabic text and Noto Sans otherwise (one
+// consistent type family). libass falls back per glyph via fontconfig.
+func fontFor(s string) string {
+	if containsArabic(s) {
+		return "Noto Sans Arabic"
+	}
+	return "Noto Sans"
+}
+
+// assText makes user text safe inside an ASS Dialogue line.
+func assText(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.ReplaceAll(s, `\`, "/")
+	s = strings.ReplaceAll(s, "{", "(")
+	s = strings.ReplaceAll(s, "}", ")")
+	return s
+}
+
+func assTime(sec float64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	cs := int(math.Round(sec * 100))
+	h := cs / 360000
+	m := (cs / 6000) % 60
+	s := (cs / 100) % 60
+	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, cs%100)
+}
+
+// titleFontSize: clear but not shouting; Arabic glyphs read smaller at the
+// same size, so Arabic titles get +20%.
+func titleFontSize(title string) int {
+	size := 62
+	switch n := len([]rune(title)); {
+	case n <= 24:
+		size = 78
+	case n <= 48:
+		size = 70
+	}
+	if containsArabic(title) {
+		size = size * 120 / 100
+	}
+	return size
+}
+
+// buildOverlayASS builds the subtitle script: the listing title only, top
+// centre, white with a soft shadow, wrapped to the frame width.
+func buildOverlayASS(in SlideshowInput, n int, sec, total float64) string {
+	_ = n
+	_ = sec
+	title := truncateRunes(assText(in.Title), 90)
+
+	var b strings.Builder
+	b.WriteString("[Script Info]\nScriptType: v4.00+\n")
+	fmt.Fprintf(&b, "PlayResX: %d\nPlayResY: %d\n", slideshowWidth, slideshowHeight)
+	b.WriteString("WrapStyle: 0\nScaledBorderAndShadow: yes\n\n")
+	b.WriteString("[V4+ Styles]\n")
+	b.WriteString("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+	// White, bold, no outline, soft 2px shadow (BackColour = shadow colour).
+	fmt.Fprintf(&b, "Style: Title,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,0,2,8,80,80,130,1\n",
+		fontFor(title), titleFontSize(title))
+	b.WriteString("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	if title != "" {
+		// \blur1 softens the shadow edge.
+		fmt.Fprintf(&b, "Dialogue: 0,%s,%s,Title,,0,0,0,,{\\blur1}%s\n", assTime(0), assTime(total+0.5), title)
+	}
+	return b.String()
+}
+
+// writeGradientPNG writes a 1080×1920 transparent PNG with a soft dark fade
+// at the top only (keeps the white title readable on bright photos).
+func writeGradientPNG(path string) error {
+	img := image.NewNRGBA(image.Rect(0, 0, slideshowWidth, slideshowHeight))
+	for y := 0; y < topBandH; y++ {
+		a := 0.62 * math.Pow(1-float64(y)/float64(topBandH), 1.6)
+		c := color.NRGBA{0, 0, 0, uint8(math.Min(255, a*255))}
+		for x := 0; x < slideshowWidth; x++ {
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
+}
+
+// escapeFilterPath quotes a file path for use inside a filtergraph option.
+func escapeFilterPath(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	p = strings.ReplaceAll(p, `'`, `'\''`)
+	return strings.ReplaceAll(p, ":", `\:`)
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
 
 func probeImageSize(ctx context.Context, imagePath string) (width, height int, err error) {
 	probe := ffprobePath()
@@ -178,95 +478,6 @@ func ffprobePath() string {
 	return ""
 }
 
-func renderKenBurnsClip(ctx context.Context, ffmpeg, imagePath, outPath string, durationSec float64, index int) error {
-	dFrames := int(durationSec * slideshowFPS)
-	if dFrames < slideshowFPS {
-		dFrames = slideshowFPS
-	}
-
-	var zoomExpr, xExpr, yExpr string
-	switch index % 4 {
-	case 0:
-		zoomExpr = "min(zoom+0.0012,1.28)"
-		xExpr = "iw/2-(iw/zoom/2)"
-		yExpr = "ih/2-(ih/zoom/2)"
-	case 1:
-		zoomExpr = "if(lte(zoom,1.0),1.25,max(zoom-0.0012,1.0))"
-		xExpr = "iw/2-(iw/zoom/2)"
-		yExpr = "ih/2-(ih/zoom/2)"
-	case 2:
-		zoomExpr = "1.15"
-		xExpr = "x+1.5"
-		yExpr = "ih/2-(ih/zoom/2)"
-	default:
-		zoomExpr = "1.15"
-		xExpr = "x-1.5"
-		yExpr = "ih/2-(ih/zoom/2)"
-	}
-
-	zp := fmt.Sprintf(
-		"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"+
-			"zoompan=z='%s':x='%s':y='%s':d=%d:s=%dx%d:fps=%d,"+
-			"format=yuv420p",
-		slideshowWidth, slideshowHeight, slideshowWidth, slideshowHeight,
-		zoomExpr, xExpr, yExpr, dFrames, slideshowWidth, slideshowHeight, slideshowFPS,
-	)
-
-	args := []string{
-		"-y", "-loop", "1", "-i", imagePath,
-		"-vf", zp,
-		"-t", fmt.Sprintf("%.3f", durationSec),
-		"-c:v", "libx264", "-preset", "medium", "-crf", "22",
-		"-pix_fmt", "yuv420p", "-an", outPath,
-	}
-	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg kenburns: %w: %s", err, trimFFmpegOut(out))
-	}
-	return nil
-}
-
-func concatClipsWithFade(ctx context.Context, ffmpeg string, clips []string, outPath string, secPerSlide float64) error {
-	if len(clips) == 1 {
-		return copyFile(clips[0], outPath)
-	}
-
-	var inputs []string
-	for _, c := range clips {
-		inputs = append(inputs, "-i", c)
-	}
-
-	var filter strings.Builder
-	prev := "[0:v]"
-	offset := secPerSlide - slideshowTransition
-	for i := 1; i < len(clips); i++ {
-		outLabel := "[vout]"
-		if i < len(clips)-1 {
-			outLabel = fmt.Sprintf("[vx%d]", i)
-		}
-		if i > 1 {
-			filter.WriteString(";")
-		}
-		fmt.Fprintf(&filter, "%s[%d:v]xfade=transition=fade:duration=%.2f:offset=%.2f%s",
-			prev, i, slideshowTransition, offset, outLabel)
-		prev = outLabel
-		offset += secPerSlide - slideshowTransition
-	}
-
-	args := append([]string{"-y"}, inputs...)
-	args = append(args,
-		"-filter_complex", filter.String(),
-		"-map", "[vout]",
-		"-c:v", "libx264", "-preset", "medium", "-crf", "22",
-		"-pix_fmt", "yuv420p", "-an", outPath,
-	)
-	_, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
-	if err != nil {
-		return concatClipsSimple(ctx, ffmpeg, clips, outPath)
-	}
-	return nil
-}
-
 func concatClipsSimple(ctx context.Context, ffmpeg string, clips []string, outPath string) error {
 	listPath := filepath.Join(filepath.Dir(outPath), "concat.txt")
 	var b strings.Builder
@@ -280,8 +491,8 @@ func concatClipsSimple(ctx context.Context, ffmpeg string, clips []string, outPa
 	}
 	args := []string{
 		"-y", "-f", "concat", "-safe", "0", "-i", listPath,
-		"-c:v", "libx264", "-preset", "medium", "-crf", "22",
-		"-pix_fmt", "yuv420p", "-an", outPath,
+		"-c:v", "libx264", "-preset", "medium", "-crf", "20",
+		"-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", outPath,
 	}
 	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
 	if err != nil {
@@ -290,139 +501,15 @@ func concatClipsSimple(ctx context.Context, ffmpeg string, clips []string, outPa
 	return nil
 }
 
-func burnTextOverlays(ctx context.Context, ffmpeg, inPath, outPath string, in SlideshowInput) error {
-	font := slideshowFontPath()
-	if font == "" {
-		return fmt.Errorf("no font file found (set SLIDESHOW_FONT_PATH)")
-	}
-	title := escapeDrawtext(truncateRunes(in.Title, 52))
-	if title == "" {
-		title = escapeDrawtext("Meskeny")
-	}
-	loc := escapeDrawtext(truncateRunes(in.Location, 44))
-	area := escapeDrawtext(strings.TrimSpace(in.Area))
-	price := escapeDrawtext(strings.TrimSpace(in.Price))
-	plot := escapeDrawtext(strings.TrimSpace(in.PlotNumber))
-	brand := escapeDrawtext("Meskeny")
-
-	detailLine := area
-	if plot != "" && area != "" {
-		detailLine = escapeDrawtext(strings.TrimSpace(in.Area + "  ·  " + in.PlotNumber))
-	} else if plot != "" {
-		detailLine = plot
-	}
-	if detailLine == "" {
-		detailLine = escapeDrawtext(" ")
-	}
-	if price == "" {
-		price = escapeDrawtext(" ")
-	}
-	if loc == "" {
-		loc = escapeDrawtext(" ")
-	}
-
-	// Clean bottom info card + thin top brand strip.
-	filter := fmt.Sprintf(
-		"[0:v]drawbox=x=0:y=0:w=iw:h=72:color=black@0.55:t=fill,"+
-			"drawtext=fontfile='%s':text='%s':fontsize=28:fontcolor=0xD16024:x=(w-text_w)/2:y=22:"+
-			"shadowcolor=black@0.5:shadowx=1:shadowy=1,"+
-			"drawbox=x=24:y=h*0.78:w=iw-48:h=h*0.17:color=black@0.72:t=fill,"+
-			"drawbox=x=24:y=h*0.78:w=iw-48:h=4:color=0xD16024@0.95:t=fill,"+
-			"drawtext=fontfile='%s':text='%s':fontsize=40:fontcolor=white:x=48:y=h*0.805:"+
-			"shadowcolor=black@0.7:shadowx=2:shadowy=2,"+
-			"drawtext=fontfile='%s':text='%s':fontsize=44:fontcolor=0xFFD166:x=48:y=h*0.855:"+
-			"shadowcolor=black@0.7:shadowx=2:shadowy=2,"+
-			"drawtext=fontfile='%s':text='%s':fontsize=30:fontcolor=white@0.95:x=48:y=h*0.905,"+
-			"drawtext=fontfile='%s':text='%s':fontsize=26:fontcolor=white@0.75:x=48:y=h*0.945[v]",
-		font, brand,
-		font, title,
-		font, price,
-		font, detailLine,
-		font, loc,
-	)
-
-	args := []string{
-		"-y", "-i", inPath,
-		"-filter_complex", filter,
-		"-map", "[v]",
-		"-c:v", "libx264", "-preset", "medium", "-crf", "22",
-		"-pix_fmt", "yuv420p", "-an", outPath,
-	}
-	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg drawtext: %w: %s", err, trimFFmpegOut(out))
-	}
-	return nil
-}
-
-// overlayRotatingWheel burns a continuously spinning Meskeny wheel badge at the bottom-right.
-func overlayRotatingWheel(ctx context.Context, ffmpeg, inPath, wheelPNG, outPath string) error {
-	filter := "[1:v]format=rgba,rotate=angle='2*PI*t/5':c=none:ow=rotw(iw):oh=roth(ih)[w];" +
-		"[0:v][w]overlay=x=main_w-overlay_w-36:y=main_h-overlay_h-48:format=auto[v]"
-	args := []string{
-		"-y", "-i", inPath, "-i", wheelPNG,
-		"-filter_complex", filter,
-		"-map", "[v]",
-		"-c:v", "libx264", "-preset", "medium", "-crf", "22",
-		"-pix_fmt", "yuv420p", "-an", outPath,
-	}
-	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg wheel overlay: %w: %s", err, trimFFmpegOut(out))
-	}
-	return nil
-}
-
-func muxMusic(ctx context.Context, ffmpeg, videoPath, musicPath, outPath string) error {
-	args := []string{
-		"-y", "-i", videoPath, "-i", musicPath,
-		"-filter_complex", "[1:a]volume=0.32[a]",
-		"-map", "0:v", "-map", "[a]",
-		"-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-		"-shortest", outPath,
-	}
-	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg mux: %w: %s", err, trimFFmpegOut(out))
-	}
-	return nil
-}
-
-func slideshowFontPath() string {
-	if p := strings.TrimSpace(os.Getenv("SLIDESHOW_FONT_PATH")); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	candidates := []string{
-		"/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-		"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-		"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-		"C:\\Windows\\Fonts\\arialbd.ttf",
-		"/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
-	}
-	return ""
-}
-
-func escapeDrawtext(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `:`, `\:`)
-	s = strings.ReplaceAll(s, `'`, `\'`)
-	s = strings.ReplaceAll(s, `%`, `\%`)
-	return s
-}
-
+// truncateRunes shortens s to max characters (rune-safe — never cuts inside an
+// Arabic letter) and adds an ellipsis.
 func truncateRunes(s string, max int) string {
 	s = strings.TrimSpace(s)
-	if max <= 0 || len(s) <= max {
+	r := []rune(s)
+	if max <= 0 || len(r) <= max {
 		return s
 	}
-	return s[:max] + "…"
+	return strings.TrimSpace(string(r[:max])) + "…"
 }
 
 func trimFFmpegOut(b []byte) string {
@@ -443,12 +530,27 @@ func copyFile(src, dst string) error {
 
 // SlideshowDuration estimates total runtime for progress UI.
 func SlideshowDuration(imageCount int, secPerSlide float64) time.Duration {
+	if imageCount < 1 {
+		imageCount = 1
+	}
 	if secPerSlide <= 0 {
-		secPerSlide = slideshowSecPerSlide
+		secPerSlide = autoSecPerSlide(imageCount)
 	}
-	if imageCount <= 1 {
-		return time.Duration(secPerSlide * float64(time.Second))
+	return time.Duration(slideshowTotalSeconds(imageCount, secPerSlide) * float64(time.Second))
+}
+
+// slideshowFontsStatus reports which overlay fonts are installed (startup log).
+// libass finds them through fontconfig by family name.
+func slideshowFontsStatus() string {
+	found := func(patterns ...string) bool {
+		for _, p := range patterns {
+			if m, _ := filepath.Glob(p); len(m) > 0 {
+				return true
+			}
+		}
+		return false
 	}
-	total := float64(imageCount)*secPerSlide - float64(imageCount-1)*slideshowTransition
-	return time.Duration(math.Max(total, secPerSlide) * float64(time.Second))
+	latin := found("/usr/share/fonts/dejavu/DejaVuSans*.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans*.ttf", `C:\Windows\Fonts\DejaVuSans*.ttf`)
+	arabic := found("/usr/share/fonts/noto/NotoSansArabic*", "/usr/share/fonts/truetype/noto/NotoSansArabic*", `C:\Windows\Fonts\NotoSansArabic*`)
+	return fmt.Sprintf("dejavu=%v noto-arabic=%v", latin, arabic)
 }

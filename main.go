@@ -738,6 +738,9 @@ func main() {
 		admin.Post("/music-tracks/upload", routes.AdminUploadMusicFile)
 		admin.Patch("/music-tracks/{id:uint}", routes.AdminUpdateMusicTrack)
 		admin.Delete("/music-tracks/{id:uint}", routes.AdminDeleteMusicTrack)
+		// Video land generation test (same pipeline as land listings; saves nothing).
+		admin.Post("/land-video-test", routes.AdminStartLandVideoTest)
+		admin.Get("/land-video-test/{id:string}", routes.AdminGetLandVideoTest)
 		admin.Get("/experiences", routes.AdminListExperiences)
 		admin.Get("/experiences/{id:uint}", routes.AdminGetExperience)
 		admin.Patch("/experiences/{id:uint}/status", routes.AdminUpdateExperienceStatus)
