@@ -25,6 +25,23 @@ type slideshowQueueJob struct {
 
 var slideshowWorkersOnce sync.Once
 
+var (
+	slideshowSlotsOnce sync.Once
+	slideshowSlots     chan struct{}
+)
+
+func acquireSlideshowSlot(ctx context.Context) error {
+	slideshowSlotsOnce.Do(func() { slideshowSlots = make(chan struct{}, slideshowWorkerCount()) })
+	select {
+	case slideshowSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseSlideshowSlot() { <-slideshowSlots }
+
 // StartSlideshowWorkers launches Redis-backed slideshow generators (idempotent).
 func StartSlideshowWorkers(db *gorm.DB) {
 	slideshowWorkersOnce.Do(func() {
@@ -33,11 +50,15 @@ func StartSlideshowWorkers(db *gorm.DB) {
 		} else {
 			log.Printf("✅ slideshow: ffmpeg=%s font=%s", ff, slideshowFontsStatus())
 		}
+		if !redisQueueEnabled() {
+			log.Printf("✅ slideshow: in-process jobs, max %d at once (Redis queue off)", slideshowWorkerCount())
+			return
+		}
 		n := slideshowWorkerCount()
 		for i := 0; i < n; i++ {
 			go runSlideshowWorker(db, i)
 		}
-		log.Printf("✅ slideshow: started %d worker(s)", n)
+		log.Printf("✅ slideshow: started %d Redis worker(s)", n)
 	})
 }
 
@@ -114,6 +135,9 @@ func slideshowMaxImages() int {
 }
 
 func runSlideshowWorker(db *gorm.DB, id int) {
+	if !redisQueueEnabled() {
+		return // jobs run in-process; no Redis polling (see redis_queue.go)
+	}
 	for {
 		jobID, ok := dequeueSlideshow(context.Background())
 		if !ok {
@@ -276,6 +300,13 @@ func EnqueueLandmarkSlideshow(db *gorm.DB, landmarkID, userID uint) (*models.Pro
 
 // ProcessSlideshowJob renders MP4, uploads to CDN, attaches to listing feed.
 func ProcessSlideshowJob(ctx context.Context, db *gorm.DB, jobID uint) error {
+	// At most slideshowWorkerCount() renders at once (ffmpeg is CPU-heavy; the
+	// startup backfill can queue many lands at the same time).
+	if err := acquireSlideshowSlot(ctx); err != nil {
+		return err
+	}
+	defer releaseSlideshowSlot()
+
 	var job models.PropertyVideoGenerationJob
 	if err := db.First(&job, jobID).Error; err != nil {
 		return err
@@ -798,7 +829,7 @@ func sanitizeLandmarkImageRecords(db *gorm.DB) int {
 }
 
 func pushSlideshowRedis(jobID uint) bool {
-	if storage.Redis == nil {
+	if !redisQueueEnabled() {
 		return false
 	}
 	b, err := json.Marshal(slideshowQueueJob{JobID: jobID})
@@ -809,7 +840,7 @@ func pushSlideshowRedis(jobID uint) bool {
 }
 
 func dequeueSlideshow(ctx context.Context) (uint, bool) {
-	if storage.Redis == nil {
+	if !redisQueueEnabled() {
 		return 0, false
 	}
 	res, err := storage.Redis.BRPop(ctx, 5*time.Second, redisSlideshowQueueKey).Result()

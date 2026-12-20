@@ -48,6 +48,9 @@ func workerCount() int {
 }
 
 func runWorker(db *gorm.DB, id int) {
+	if !redisQueueEnabled() {
+		return // jobs run in-process; no Redis polling (see redis_queue.go)
+	}
 	for {
 		job, ok := dequeue(context.Background())
 		if !ok {
@@ -182,7 +185,7 @@ func BackfillPendingPropertySaleVideos(db *gorm.DB, limit int) {
 }
 
 func pushRedis(job queueJob) bool {
-	if storage.Redis == nil {
+	if !redisQueueEnabled() {
 		return false
 	}
 	b, err := json.Marshal(job)
@@ -193,7 +196,7 @@ func pushRedis(job queueJob) bool {
 }
 
 func dequeue(ctx context.Context) (queueJob, bool) {
-	if storage.Redis == nil {
+	if !redisQueueEnabled() {
 		return queueJob{}, false
 	}
 	res, err := storage.Redis.BRPop(ctx, 5*time.Second, redisQueueKey).Result()
