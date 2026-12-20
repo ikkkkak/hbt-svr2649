@@ -8,6 +8,7 @@ const (
 	EntityPropertySaleVideo = "property_sale_video"
 	EntityProperty         = "property"
 	EntityPropertySale     = "property_sale"
+	EntityLandmark         = "landmark" // land for sale (Landmark.ID)
 )
 
 // EventType for interactions
@@ -19,6 +20,11 @@ const (
 	EventShare          = "share"
 	EventMessageOwner   = "message_owner"
 	EventBookingAttempt = "booking_attempt"
+	// EventListingOpen: the app opened a listing's detail screen (rent / sale /
+	// land). Sent explicitly by the app (POST /api/listing-views), so — unlike
+	// the server-side property_view mirror on GET details — prefetches never
+	// count. Feeds the admin "unique devices per day" charts.
+	EventListingOpen = "listing_open"
 )
 
 // Interaction is an append-only log for all user interactions with videos and properties.

@@ -559,6 +559,9 @@ func main() {
 	// Append-only interaction tracking for recommendation engine (optional auth; deviceId for anonymous)
 	app.Post("/api/interactions/track", optionalAuthMiddleware, routes.TrackInteraction)
 
+	// Listing detail-screen views (rent / sale / land) → admin unique-devices-per-day charts
+	app.Post("/api/listing-views", optionalAuthMiddleware, routes.TrackListingView)
+
 	// Recommendation feed and suggested content (optional auth; device_id for anonymous)
 	rec := app.Party("/api/recommendations", optionalAuthMiddleware)
 	{
@@ -703,6 +706,7 @@ func main() {
 	admin := app.Party("/api/admin", accessTokenVerifierMiddleware, utils.AdminOnlyMiddleware, utils.UserIDFromTokenMiddleware)
 	{
 		admin.Get("/orchestrator/stats", routes.AdminOrchestratorStats)
+		admin.Get("/listing-views", routes.AdminListingViews)
 		admin.Get("/orchestrator/users/{userID:uint}/log", routes.AdminOrchestratorUserLog)
 		admin.Get("/users", routes.AdminListUsers)
 		admin.Post("/users/{id:uint}/contact", routes.AdminContactUser)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -43,12 +44,19 @@ const (
 	// slideshowMaxZoom caps the gentle push so the photo is never "too zoomed".
 	slideshowMaxZoom = 1.05
 
-	// Photo box: the whole photo is fitted inside it (never cropped).
-	photoBoxW   = 1020
-	photoBoxH   = 1240
-	photoBoxTop = 470
+	// titleTop: the title starts this far from the top. The app draws its filter
+	// chips over the top of the feed (≈ 48-98 pt); with the video letterboxed
+	// (CONTAIN) that zone reaches ≈ 300 px of the video on small iPhones (SE), so
+	// the title starts below it — otherwise it is hidden behind the chips.
+	titleTop = 360
 
-	topBandH = 560 // soft dark fade behind the title
+	// Photo box: the whole photo is fitted inside it (never cropped), below the
+	// title (2 lines max ≈ 240 px).
+	photoBoxW   = 1020
+	photoBoxH   = 1120
+	photoBoxTop = 630
+
+	topBandH = 720 // soft dark fade behind the title
 )
 
 // SlideshowInput is everything FFmpeg needs to render a vertical marketing clip.
@@ -362,6 +370,16 @@ func assTime(sec float64) string {
 // titleFontSize: clear but not shouting; Arabic glyphs read smaller at the
 // same size, so Arabic titles get +20%.
 func titleFontSize(title string) int {
+	size := titleBaseFontSize(title)
+	if containsArabic(title) {
+		size = size * 120 / 100
+	}
+	return size
+}
+
+// titleBaseFontSize is the Latin size (Arabic glyphs are drawn 20% larger to
+// look the same size).
+func titleBaseFontSize(title string) int {
 	size := 62
 	switch n := len([]rune(title)); {
 	case n <= 24:
@@ -369,10 +387,24 @@ func titleFontSize(title string) int {
 	case n <= 48:
 		size = 70
 	}
-	if containsArabic(title) {
-		size = size * 120 / 100
-	}
 	return size
+}
+
+// latinRun: a Latin word/code inside an Arabic title (e.g. "H8", "socogim",
+// "NC_57"), digits included so "H8" is drawn in one font.
+var latinRun = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_\-./]*`)
+
+// mixedScriptTitle draws Latin runs of an Arabic title in Noto Sans at the base
+// size. Otherwise libass falls back per glyph at the enlarged Arabic size:
+// Latin letters come out too big and digits inside codes ("H8") too small.
+func mixedScriptTitle(title string) string {
+	if !containsArabic(title) {
+		return title
+	}
+	base := titleBaseFontSize(title)
+	return latinRun.ReplaceAllStringFunc(title, func(run string) string {
+		return fmt.Sprintf("{\\fnNoto Sans\\fs%d}%s{\\r\\blur1}", base, run)
+	})
 }
 
 // buildOverlayASS builds the subtitle script: the listing title only, top
@@ -389,12 +421,12 @@ func buildOverlayASS(in SlideshowInput, n int, sec, total float64) string {
 	b.WriteString("[V4+ Styles]\n")
 	b.WriteString("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
 	// White, bold, no outline, soft 2px shadow (BackColour = shadow colour).
-	fmt.Fprintf(&b, "Style: Title,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,0,2,8,80,80,130,1\n",
-		fontFor(title), titleFontSize(title))
+	fmt.Fprintf(&b, "Style: Title,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,0,2,8,80,80,%d,1\n",
+		fontFor(title), titleFontSize(title), titleTop)
 	b.WriteString("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 	if title != "" {
 		// \blur1 softens the shadow edge.
-		fmt.Fprintf(&b, "Dialogue: 0,%s,%s,Title,,0,0,0,,{\\blur1}%s\n", assTime(0), assTime(total+0.5), title)
+		fmt.Fprintf(&b, "Dialogue: 0,%s,%s,Title,,0,0,0,,{\\blur1}%s\n", assTime(0), assTime(total+0.5), mixedScriptTitle(title))
 	}
 	return b.String()
 }

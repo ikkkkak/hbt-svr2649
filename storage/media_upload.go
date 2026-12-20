@@ -348,7 +348,14 @@ func UploadLocalVideoPreserve(localPath, publicID, contentType string) map[strin
 
 	}
 
-	return UploadLocalFile(localPath, pid, mime)
+	// Keep the original quality but move the moov index to the front so the
+	// feed can start playing it from the first bytes (phone uploads put it last).
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	uploadPath, cleanup := mediaoptimize.RemuxFaststart(ctx, localPath)
+	defer cleanup()
+
+	return UploadLocalFile(uploadPath, pid, mime)
 
 }
 

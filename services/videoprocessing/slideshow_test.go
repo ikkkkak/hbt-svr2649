@@ -2,6 +2,7 @@ package videoprocessing
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,4 +139,36 @@ func TestRenderSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("rendered %d photo(s) in %s → %s", len(imgs), time.Since(start).Round(time.Millisecond), out)
+}
+
+// The app draws its filter chips over the top of the feed. With the video
+// letterboxed on a small iPhone (375x667, page 587 pt) the chips reach 98 pt
+// = ~320 px of the video: the title must start below that, and above the photo.
+func TestTitleClearsAppTopBar(t *testing.T) {
+	scale := 587.0 / float64(slideshowHeight) // iPhone SE: height-limited letterbox
+	if float64(titleTop)*scale < 98+8 {
+		t.Fatalf("title starts at %.0f pt, under the app filter bar (98 pt)", float64(titleTop)*scale)
+	}
+	if !strings.Contains(buildOverlayASS(SlideshowInput{Title: "أرض للبيع"}, 2, 4, 7.4), fmt.Sprintf(",8,80,80,%d,1", titleTop)) {
+		t.Fatal("title style does not use titleTop")
+	}
+	if photoBoxTop < titleTop+240 {
+		t.Fatalf("photo (top %d) would overlap a 2-line title starting at %d", photoBoxTop, titleTop)
+	}
+	if photoBoxTop+photoBoxH > slideshowHeight {
+		t.Fatal("photo box runs off the frame")
+	}
+}
+
+func TestMixedScriptTitle(t *testing.T) {
+	got := mixedScriptTitle("قطعة أرض في الفوز Liaison H8 المساحة 400")
+	if !strings.Contains(got, `{\fnNoto Sans\fs70}Liaison{\r\blur1}`) || !strings.Contains(got, `{\fnNoto Sans\fs70}H8{\r\blur1}`) {
+		t.Fatalf("latin runs not wrapped: %s", got)
+	}
+	if strings.Contains(got, `}400{`) {
+		t.Fatalf("plain numbers must stay in the Arabic font: %s", got)
+	}
+	if mixedScriptTitle("Terrain H8") != "Terrain H8" {
+		t.Fatal("Latin-only titles must be unchanged")
+	}
 }
