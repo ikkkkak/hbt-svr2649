@@ -12,6 +12,7 @@ import (
 	"apartments-clone-server/services/listing_ai"
 	"apartments-clone-server/services/meskenyguide"
 	"apartments-clone-server/services/videoprocessing"
+	"apartments-clone-server/services/whatsapp"
 	pushsvc "apartments-clone-server/services/push"
 	"apartments-clone-server/storage"
 	"apartments-clone-server/utils"
@@ -236,6 +237,8 @@ func main() {
 	videoprocessing.StartWorkers(storage.DB)
 	videoprocessing.StartSlideshowWorkers(storage.DB)
 	videoprocessing.LogSlideshowStartupStatus()
+	// Admin WhatsApp campaigns sender (idle unless WHATSAPP_* env is set)
+	whatsapp.StartSender(storage.DB)
 	go func() {
 		time.Sleep(2 * time.Second)
 		videoprocessing.BackfillSlideshowVideosOnStart(storage.DB)
@@ -561,6 +564,9 @@ func main() {
 
 	// Listing detail-screen views (rent / sale / land) → admin unique-devices-per-day charts
 	app.Post("/api/listing-views", optionalAuthMiddleware, routes.TrackListingView)
+	// WhatsApp Cloud API webhook (Meta → us): delivery receipts + STOP replies
+	app.Get("/api/whatsapp/webhook", routes.WhatsAppWebhookVerify)
+	app.Post("/api/whatsapp/webhook", routes.WhatsAppWebhookReceive)
 
 	// Recommendation feed and suggested content (optional auth; device_id for anonymous)
 	rec := app.Party("/api/recommendations", optionalAuthMiddleware)
@@ -707,6 +713,18 @@ func main() {
 	{
 		admin.Get("/orchestrator/stats", routes.AdminOrchestratorStats)
 		admin.Get("/listing-views", routes.AdminListingViews)
+		// WhatsApp campaigns
+		admin.Get("/whatsapp/config", routes.AdminWhatsAppConfig)
+		admin.Get("/whatsapp/templates", routes.AdminWhatsAppTemplates)
+		admin.Get("/whatsapp/listing", routes.AdminWhatsAppListing)
+		admin.Post("/whatsapp/audience", routes.AdminWhatsAppAudience)
+		admin.Post("/whatsapp/test", routes.AdminWhatsAppTest)
+		admin.Get("/whatsapp/campaigns", routes.AdminWhatsAppListCampaigns)
+		admin.Post("/whatsapp/campaigns", routes.AdminWhatsAppCreateCampaign)
+		admin.Get("/whatsapp/campaigns/{id:uint}", routes.AdminWhatsAppGetCampaign)
+		admin.Get("/whatsapp/campaigns/{id:uint}/messages", routes.AdminWhatsAppCampaignMessages)
+		admin.Post("/whatsapp/campaigns/{id:uint}/cancel", routes.AdminWhatsAppCancelCampaign)
+		admin.Post("/whatsapp/campaigns/{id:uint}/retry", routes.AdminWhatsAppRetryCampaign)
 		admin.Get("/orchestrator/users/{userID:uint}/log", routes.AdminOrchestratorUserLog)
 		admin.Get("/users", routes.AdminListUsers)
 		admin.Post("/users/{id:uint}/contact", routes.AdminContactUser)

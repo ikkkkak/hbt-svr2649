@@ -210,6 +210,10 @@ func performMigrations(db *gorm.DB) {
 		&models.RefreshToken{},
 		// Recommendation & notification system (TikTok-style)
 		&models.Interaction{},
+		// Admin WhatsApp campaigns (Cloud API) + delivery tracking + opt-outs
+		&models.WhatsAppCampaign{},
+		&models.WhatsAppMessage{},
+		&models.WhatsAppOptOut{},
 		&models.ClientMutation{},
 		&models.RecommendationCache{},
 		&models.NotificationEvent{},
