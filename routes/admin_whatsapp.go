@@ -57,7 +57,7 @@ func AdminWhatsAppTemplates(ctx iris.Context) {
 	list, err := c.ListTemplates(cctx)
 	if err != nil {
 		ctx.StatusCode(http.StatusBadGateway)
-		ctx.JSON(iris.Map{"error": err.Error()})
+		ctx.JSON(iris.Map{"error": waSetupHint(err), "details": err.Error()})
 		return
 	}
 	out := make([]iris.Map, 0, len(list))
@@ -644,4 +644,209 @@ func AdminWhatsAppRetryCampaign(ctx iris.Context) {
 			Updates(map[string]any{"status": models.WACampaignSending, "completed_at": nil})
 	}
 	ctx.JSON(iris.Map{"ok": true, "requeued": n})
+}
+
+// GET /api/admin/whatsapp/listings?kind=rent|sale|land&q=&limit=
+// Newest listings for the campaign picker (photo + title + price), searchable
+// by title, address or ID.
+func AdminWhatsAppListings(ctx iris.Context) {
+	kind := ctx.URLParam("kind")
+	q := strings.TrimSpace(ctx.URLParam("q"))
+	limit, _ := strconv.Atoi(ctx.URLParamDefault("limit", "40"))
+	if limit < 1 || limit > 100 {
+		limit = 40
+	}
+	type item struct {
+		waListing
+		Status string `json:"status"`
+	}
+	out := []item{}
+	search := func(db *gorm.DB, cols ...string) *gorm.DB {
+		if q == "" {
+			return db
+		}
+		like := "%" + q + "%"
+		conds := make([]string, 0, len(cols)+1)
+		args := make([]any, 0, len(cols)+1)
+		for _, c := range cols {
+			conds = append(conds, c+" ILIKE ?")
+			args = append(args, like)
+		}
+		if id, err := strconv.ParseUint(q, 10, 32); err == nil {
+			conds = append(conds, "id = ?")
+			args = append(args, id)
+		}
+		return db.Where("("+strings.Join(conds, " OR ")+")", args...)
+	}
+	add := func(id uint, title, city string, images []byte, price float64, status string) {
+		l := waListing{Kind: kind, ID: id, Title: title, City: city, Image: firstImage(images), PriceText: formatMRU(price)}
+		l.ShareCode = EncodeShareCode(kind, uint32(id))
+		l.URL = waListingLinkBase + l.ShareCode
+		out = append(out, item{waListing: l, Status: status})
+	}
+	var err error
+	switch kind {
+	case "rent":
+		var rows []models.Property
+		err = search(storage.DB.Model(&models.Property{}), "title", "address_line1").
+			Select("id, title, city, images, nightly_price, is_active").
+			Order("id DESC").Limit(limit).Find(&rows).Error
+		for _, p := range rows {
+			st := "active"
+			if p.IsActive != nil && !*p.IsActive {
+				st = "inactive"
+			}
+			add(p.ID, p.Title, p.City, []byte(p.Images), float64(p.NightlyPrice), st)
+		}
+	case "sale":
+		var rows []models.PropertySale
+		err = search(storage.DB.Model(&models.PropertySale{}), "title", "address").
+			Select("id, title, city, images, listing_price, status").
+			Order("id DESC").Limit(limit).Find(&rows).Error
+		for _, p := range rows {
+			b, _ := json.Marshal(p.Images)
+			add(p.ID, p.Title, p.City, b, p.ListingPrice, p.Status)
+		}
+	case "land":
+		var rows []models.Landmark
+		err = search(storage.DB.Model(&models.Landmark{}), "title").
+			Select("id, title, images, price, status").
+			Order("id DESC").Limit(limit).Find(&rows).Error
+		for _, p := range rows {
+			add(p.ID, p.Title, "", p.Images, p.Price, p.Status)
+		}
+	default:
+		ctx.StatusCode(http.StatusBadRequest)
+		ctx.JSON(iris.Map{"error": "kind must be rent, sale or land"})
+		return
+	}
+	if err != nil {
+		ctx.StatusCode(http.StatusInternalServerError)
+		ctx.JSON(iris.Map{"error": "Failed to load listings"})
+		return
+	}
+	ctx.JSON(iris.Map{"items": out})
+}
+
+// waSetupHint turns Meta's setup errors into a fix the admin can act on.
+func waSetupHint(err error) string {
+	var e *whatsapp.APIError
+	if !errors.As(err, &e) {
+		return err.Error()
+	}
+	switch {
+	case e.Code == 190:
+		return "WHATSAPP_ACCESS_TOKEN is invalid or expired — create a permanent System User token in Meta Business Settings and update Dokploy"
+	case e.Code == 100 && (e.Subcode == 33 || strings.Contains(e.Message, "does not exist")):
+		return "WHATSAPP_WABA_ID is wrong, or the token's System User is not assigned to this WhatsApp account — use the WhatsApp Business Account ID (not the app ID or phone number ID)"
+	case e.Code == 10 || e.Code == 200 || (e.Code >= 200 && e.Code < 300):
+		return "The access token is missing the whatsapp_business_management / whatsapp_business_messaging permissions — regenerate the System User token with both"
+	case e.HTTPStatus == 0:
+		return "Server could not reach graph.facebook.com: " + e.Details
+	}
+	return fmt.Sprintf("Meta error %d: %s", e.Code, firstNonBlank(e.Title, e.Message))
+}
+
+// waDirectHint explains the errors a direct (non-template) send usually hits.
+func waDirectHint(e *whatsapp.APIError) string {
+	switch e.Code {
+	case 131047:
+		return "This number hasn't messaged your WhatsApp number in the last 24 hours. WhatsApp only allows a normal message inside that window — ask them to send you any message first, or send a campaign with an approved template."
+	case 131030:
+		return "This number is not in the test number's allowed list — add it in Meta → WhatsApp → API Setup → To → Manage phone number list."
+	case 131026:
+		return "This number is not on WhatsApp or can't receive messages."
+	case 131053:
+		return "WhatsApp couldn't download the property photo."
+	}
+	return firstNonBlank(e.Title, e.Message)
+}
+
+// POST /api/admin/whatsapp/send-listing {kind, id, phone, note}
+// Sends one property (photo + title + price + link) to one number right now.
+func AdminWhatsAppSendListing(ctx iris.Context) {
+	cfg := whatsapp.LoadConfig()
+	if !cfg.CanSend() {
+		ctx.StatusCode(http.StatusServiceUnavailable)
+		ctx.JSON(iris.Map{"error": "WhatsApp is not configured on the server"})
+		return
+	}
+	var req struct {
+		Kind  string `json:"kind"`
+		ID    uint   `json:"id"`
+		Phone string `json:"phone"`
+		Note  string `json:"note"`
+	}
+	if err := ctx.ReadJSON(&req); err != nil {
+		ctx.StatusCode(http.StatusBadRequest)
+		ctx.JSON(iris.Map{"error": "Invalid body"})
+		return
+	}
+	phone, ok := whatsapp.NormalizeMRPhone(req.Phone)
+	if !ok {
+		ctx.StatusCode(http.StatusBadRequest)
+		ctx.JSON(iris.Map{"error": "Phone must be 8 digits (or 222 + 8 digits), starting with 2, 3 or 4"})
+		return
+	}
+	l, err := loadWAListing(req.Kind, req.ID)
+	if err != nil {
+		ctx.StatusCode(http.StatusNotFound)
+		ctx.JSON(iris.Map{"error": "Listing not found"})
+		return
+	}
+
+	var b strings.Builder
+	if note := strings.TrimSpace(req.Note); note != "" {
+		b.WriteString(note + "\n\n")
+	}
+	b.WriteString("🏠 *" + strings.TrimSpace(l.Title) + "*")
+	if l.PriceText != "" {
+		b.WriteString("\n💰 " + l.PriceText)
+	}
+	if l.City != "" {
+		b.WriteString("\n📍 " + l.City)
+	}
+	b.WriteString("\n\n👉 " + l.URL)
+	text := b.String()
+
+	cctx, cancel := context.WithTimeout(ctx.Request().Context(), 25*time.Second)
+	defer cancel()
+	wamid, err := cfg.SendListingMessage(cctx, phone, l.Image, text)
+	if err != nil {
+		ctx.StatusCode(http.StatusBadGateway)
+		var apiErr *whatsapp.APIError
+		if errors.As(err, &apiErr) {
+			ctx.JSON(iris.Map{"error": waDirectHint(apiErr), "code": apiErr.Code})
+			return
+		}
+		ctx.JSON(iris.Map{"error": err.Error()})
+		return
+	}
+
+	// Tracked like a one-recipient campaign so delivered/read show up.
+	now := time.Now()
+	camp := models.WhatsAppCampaign{
+		CreatedByUserID: waAdminID(ctx),
+		Name:            "Direct: " + l.Title,
+		TemplateName:    "(direct message)",
+		BodyParams:      "[]",
+		HeaderImageURL:  l.Image,
+		ListingKind:     l.Kind,
+		ListingID:       l.ID,
+		Audience:        "direct",
+		Status:          models.WACampaignCompleted,
+		TotalRecipients: 1,
+		StartedAt:       &now,
+		CompletedAt:     &now,
+	}
+	if len(camp.Name) > 160 {
+		camp.Name = camp.Name[:160]
+	}
+	if storage.DB.Create(&camp).Error == nil {
+		storage.DB.Create(&models.WhatsAppMessage{
+			CampaignID: camp.ID, Phone: phone, Status: models.WAMsgSent,
+			WAMessageID: wamid, Attempts: 1, SentAt: &now,
+		})
+	}
+	ctx.JSON(iris.Map{"ok": true, "wa_message_id": wamid, "phone": whatsapp.DisplayMRPhone(phone), "campaign_id": camp.ID})
 }

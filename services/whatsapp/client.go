@@ -261,3 +261,37 @@ func (c Config) ListTemplates(ctx context.Context) ([]Template, error) {
 	}
 	return all, nil
 }
+
+// SendListingMessage sends a normal (non-template) message: the photo with a
+// caption, or text with a link preview when there is no photo. WhatsApp only
+// accepts this within 24 h of the recipient's last message to the business
+// number (error 131047 otherwise).
+func (c Config) SendListingMessage(ctx context.Context, to, imageURL, text string) (string, error) {
+	body := map[string]any{
+		"messaging_product": "whatsapp",
+		"recipient_type":    "individual",
+		"to":                to,
+	}
+	if imageURL != "" {
+		if len(text) > 1024 { // caption limit
+			text = text[:1021] + "..."
+		}
+		body["type"] = "image"
+		body["image"] = map[string]any{"link": imageURL, "caption": text}
+	} else {
+		body["type"] = "text"
+		body["text"] = map[string]any{"body": text, "preview_url": true}
+	}
+	var out struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	if err := c.do(ctx, http.MethodPost, c.graphURL(c.PhoneNumberID+"/messages"), body, &out); err != nil {
+		return "", err
+	}
+	if len(out.Messages) == 0 || out.Messages[0].ID == "" {
+		return "", &APIError{HTTPStatus: 200, Message: "no message id in response"}
+	}
+	return out.Messages[0].ID, nil
+}
